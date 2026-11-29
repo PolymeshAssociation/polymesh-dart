@@ -30,6 +30,13 @@ pub use polymesh_dart_common::{
     MediatorId, PendingTxnCounter,
 };
 
+/// `s` without a leading `0x` or `0X`.
+pub fn strip_hex_prefix(s: &str) -> &str {
+    s.strip_prefix("0x")
+        .or_else(|| s.strip_prefix("0X"))
+        .unwrap_or(s)
+}
+
 #[cfg(feature = "sp-io")]
 pub fn blake2_256<T: codec::Encode>(data: &T) -> [u8; 32] {
     data.using_encoded(sp_io::hashing::blake2_256)

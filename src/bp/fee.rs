@@ -40,6 +40,12 @@ pub fn relayer_batch_proof_context(nullifier: &FeeAccountStateNullifier) -> Vec<
     (b"polymesh/dart/submission/v1".as_slice(), 1u8, nullifier).encode()
 }
 
+/// Canonical submission context for proofs bound to the account that submits a batch without a
+/// relayer, such as an instant or batched settlement.
+pub fn non_relayer_batch_proof_context<AccountId: Encode>(account: &AccountId) -> Vec<u8> {
+    (b"polymesh/dart/submission/v1".as_slice(), 2u8, account).encode()
+}
+
 #[derive(Clone, Debug, Encode, Decode, DecodeWithMemTracking, TypeInfo, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub enum FeeAccountStateUpdateAction {

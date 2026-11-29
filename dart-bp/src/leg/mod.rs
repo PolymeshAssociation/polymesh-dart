@@ -437,15 +437,24 @@ impl<F: PrimeField, G: AffineRepr<ScalarField = F>> MediatorEncryption<G> {
     /// First index whose decryption under `sk_enc` equals `affirmation_key`.
     pub fn find_key_index(&self, sk_enc: &F, affirmation_key: &G) -> Result<usize> {
         let mut sk_enc_inv = sk_enc.inverse().ok_or(Error::InvertingZero)?;
-        let ct_med = self.ct_med.into_group();
-        let idx = self
-            .eph_pk_med_keys
-            .iter()
-            .position(|eph_pk| (ct_med - (*eph_pk * sk_enc_inv)).into_affine() == *affirmation_key);
+        let idx = self.find_key_index_given_sk_inv(&sk_enc_inv, affirmation_key);
         sk_enc_inv.zeroize();
-        idx.ok_or_else(|| {
-            Error::ProofGenerationError("No mediator encryption key matches".to_string())
-        })
+        idx
+    }
+
+    /// Same as [`Self::find_key_index`] but takes `sk_enc_inv = sk_enc^{-1}`.
+    pub fn find_key_index_given_sk_inv(
+        &self,
+        sk_enc_inv: &F,
+        affirmation_key: &G,
+    ) -> Result<usize> {
+        let ct_med = self.ct_med.into_group();
+        self.eph_pk_med_keys
+            .iter()
+            .position(|eph_pk| (ct_med - (*eph_pk * sk_enc_inv)).into_affine() == *affirmation_key)
+            .ok_or_else(|| {
+                Error::ProofGenerationError("No mediator encryption key matches".to_string())
+            })
     }
 }
 
@@ -914,7 +923,7 @@ impl<F: PrimeField, G: AffineRepr<ScalarField = F>> LegEncryption<G> {
             self.leg_enc_core_and_eph_keys.eph_pk_s.r3,
         );
         let amount = solve_discrete_log_precomputed::<G::Group>(max_amount, enc_gen, amount_pt)
-            .ok_or_else(|| Error::DecryptionFailed("Discrete log of `amount` failed.".into()))?;
+            .ok_or(Error::AmountNotInRange(max_amount))?;
 
         let sender = Self::decrypt_element_with_sk_inv(
             &sk_enc_inv,
@@ -970,7 +979,7 @@ impl<F: PrimeField, G: AffineRepr<ScalarField = F>> LegEncryption<G> {
             self.leg_enc_core_and_eph_keys.eph_pk_r.r3,
         );
         let amount = solve_discrete_log_precomputed::<G::Group>(max_amount, enc_gen, amount_pt)
-            .ok_or_else(|| Error::DecryptionFailed("Discrete log of `amount` failed.".into()))?;
+            .ok_or(Error::AmountNotInRange(max_amount))?;
 
         let receiver = Self::decrypt_element_with_sk_inv(
             &sk_enc_inv,
@@ -1014,6 +1023,31 @@ impl<F: PrimeField, G: AffineRepr<ScalarField = F>> LegEncryption<G> {
         max_asset_id: Option<AssetId>,
         max_amount: Option<Balance>,
     ) -> Result<(G, G, AssetId, Balance)> {
+        let mut sk_inv = sk
+            .inverse()
+            .ok_or_else(|| Error::InvalidSecretKey("Inverse failed".into()))?;
+        let res = self.decrypt_given_key_with_limits_given_sk_inv(
+            &sk_inv,
+            is_public_enc_key,
+            key_index,
+            enc_gen,
+            max_asset_id,
+            max_amount,
+        );
+        Zeroize::zeroize(&mut sk_inv);
+        res
+    }
+
+    /// Same as [`Self::decrypt_given_key_with_limits`] but takes `sk_inv = sk^{-1}`.
+    pub fn decrypt_given_key_with_limits_given_sk_inv(
+        &self,
+        sk_inv: &F,
+        is_public_enc_key: bool,
+        key_index: usize,
+        enc_gen: G,
+        max_asset_id: Option<AssetId>,
+        max_amount: Option<Balance>,
+    ) -> Result<(G, G, AssetId, Balance)> {
         let eph_keys = if is_public_enc_key {
             &self.eph_pk_public_enc_keys
         } else {
@@ -1025,30 +1059,23 @@ impl<F: PrimeField, G: AffineRepr<ScalarField = F>> LegEncryption<G> {
         let max_asset_id = max_asset_id.unwrap_or(MAX_ASSET_ID);
         let max_amount = max_amount.unwrap_or(MAX_BALANCE);
 
-        // Compute inverse of secret key once.
-        let mut sk_inv = sk
-            .inverse()
-            .ok_or_else(|| Error::InvalidSecretKey("Inverse failed".into()))?;
-
         // Try to decrypt asset-id and amount first as they will fail if the wrong secret key is used.
         let enc_gen = enc_gen.into_group();
         let asset_id =
-            self.decrypt_asset_id(&sk_inv, is_public_enc_key, key_index, enc_gen, max_asset_id)?;
+            self.decrypt_asset_id(sk_inv, is_public_enc_key, key_index, enc_gen, max_asset_id)?;
         let amount =
-            self.decrypt_amount(&sk_inv, is_public_enc_key, key_index, enc_gen, max_amount)?;
+            self.decrypt_amount(sk_inv, is_public_enc_key, key_index, enc_gen, max_amount)?;
 
         let sender = Self::decrypt_as_group_element(
-            &sk_inv,
+            sk_inv,
             self.leg_enc_core_and_eph_keys.core.ct_s,
             eph_keys[key_index].r1,
         );
         let receiver = Self::decrypt_as_group_element(
-            &sk_inv,
+            sk_inv,
             self.leg_enc_core_and_eph_keys.core.ct_r,
             eph_keys[key_index].r2,
         );
-
-        Zeroize::zeroize(&mut sk_inv);
 
         Ok((
             sender.into_affine(),
@@ -1078,13 +1105,13 @@ impl<F: PrimeField, G: AffineRepr<ScalarField = F>> LegEncryption<G> {
         match &self.leg_enc_core_and_eph_keys.core.ct_asset_id {
             AssetIdEncryption::Revealed(id) => Ok(*id as AssetId),
             AssetIdEncryption::Ciphertext(ct) => {
-                let asset_id =
-                    Self::decrypt_as_group_element(sk_inv, *ct, eph_keys[key_index].r4.unwrap());
+                let eph_pk = eph_keys[key_index]
+                    .r4
+                    .ok_or(Error::MissingAssetIdEphemeralKey)?;
+                let asset_id = Self::decrypt_as_group_element(sk_inv, *ct, eph_pk);
                 solve_discrete_log_precomputed::<G::Group>(max_asset_id as _, enc_gen, asset_id)
                     .map(|id| id as AssetId)
-                    .ok_or_else(|| {
-                        Error::DecryptionFailed("Discrete log of `asset_id` failed.".into())
-                    })
+                    .ok_or(Error::AssetIdNotInRange(max_asset_id))
             }
         }
     }
@@ -1112,7 +1139,7 @@ impl<F: PrimeField, G: AffineRepr<ScalarField = F>> LegEncryption<G> {
         );
 
         solve_discrete_log_precomputed::<G::Group>(max_amount, enc_gen, amount)
-            .ok_or_else(|| Error::DecryptionFailed("Discrete log of `amount` failed.".into()))
+            .ok_or(Error::AmountNotInRange(max_amount))
     }
 
     pub fn decrypt_as_group_element(sk_inv: &F, encrypted: G, eph_pk: G) -> G::Group {
@@ -1130,9 +1157,7 @@ impl<F: PrimeField, G: AffineRepr<ScalarField = F>> LegEncryption<G> {
         match &self.leg_enc_core_and_eph_keys.core.ct_asset_id {
             AssetIdEncryption::Revealed(id) => Ok(*id as AssetId),
             AssetIdEncryption::Ciphertext(ct) => {
-                let eph_pk_asset_id = eph_pk.ok_or_else(|| {
-                    Error::DecryptionFailed("Missing ephemeral key for asset ID decryption".into())
-                })?;
+                let eph_pk_asset_id = eph_pk.ok_or(Error::MissingAssetIdEphemeralKey)?;
                 let asset_id_pt =
                     Self::decrypt_element_with_sk_inv(&sk_enc_inv, *ct, eph_pk_asset_id);
                 solve_discrete_log_precomputed::<G::Group>(
@@ -1140,7 +1165,7 @@ impl<F: PrimeField, G: AffineRepr<ScalarField = F>> LegEncryption<G> {
                     enc_gen,
                     asset_id_pt,
                 )
-                .ok_or_else(|| Error::DecryptionFailed("Discrete log of `asset_id` failed.".into()))
+                .ok_or(Error::AssetIdNotInRange(max_asset_id))
                 .map(|id| id as AssetId)
             }
         }
@@ -1207,11 +1232,9 @@ impl<P: GLVConfig> LegEncryption<Affine<P>> {
                     assets.push(Either::Left(*id as AssetId));
                 }
                 AssetIdEncryption::Ciphertext(ct) => {
-                    let eph = leg.eph_pk_asset_id(role.is_sender()).ok_or_else(|| {
-                        Error::DecryptionFailed(
-                            "Missing ephemeral key for asset ID decryption".into(),
-                        )
-                    })?;
+                    let eph = leg
+                        .eph_pk_asset_id(role.is_sender())
+                        .ok_or(Error::MissingAssetIdEphemeralKey)?;
                     assets.push(Either::Right(eph_pks.len()));
                     eph_pks.push(eph);
                     cts.push(*ct);
@@ -1243,14 +1266,12 @@ impl<P: GLVConfig> LegEncryption<Affine<P>> {
 
         let mut out = Vec::with_capacity(n);
         for i in 0..n {
-            let amount = amounts[i].ok_or_else(|| {
-                Error::DecryptionFailed("Discrete log of `amount` failed.".into())
-            })?;
+            let amount = amounts[i].ok_or(Error::AmountNotInRange(max_amount))?;
             let asset_id = match assets[i] {
                 Either::Left(id) => id,
-                Either::Right(j) => asset_ids[j - n].ok_or_else(|| {
-                    Error::DecryptionFailed("Discrete log of `asset_id` failed.".into())
-                })? as AssetId,
+                Either::Right(j) => {
+                    asset_ids[j - n].ok_or(Error::AssetIdNotInRange(max_asset_id))? as AssetId
+                }
             };
             out.push((asset_id, amount));
         }

@@ -1032,6 +1032,24 @@ mod tests {
     }
 
     #[test]
+    fn from_str_works() {
+        let mut rng = rand::thread_rng();
+        let pk = AccountKeys::rand(&mut rng).unwrap().public_keys().enc;
+        let hex = pk.to_string();
+        for s in [
+            hex.clone(),
+            format!("0x{hex}"),
+            format!("0X{hex}"),
+            format!("0X{}", hex.to_uppercase()),
+        ] {
+            assert_eq!(EncryptionPublicKey::from_str(&s).unwrap(), pk);
+        }
+
+        let settlement_ref: SettlementRef = format!("0X{}", "AB".repeat(32)).parse().unwrap();
+        assert_eq!(settlement_ref.0, [0xab; 32]);
+    }
+
+    #[test]
     fn key_distribution() {
         let mut rng = rand::thread_rng();
         let distributor = EncryptionKeyPair::rand(&mut rng).unwrap();
@@ -2604,6 +2622,29 @@ mod tests {
                 .derive_account_keys("seed/0")
                 .unwrap(),
         ];
+
+        for k in &keys {
+            k.check_consistency().unwrap();
+        }
+        let mut swapped = keys[0].clone();
+        swapped.enc.public = keys[1].enc.public;
+        assert!(matches!(
+            swapped.check_consistency(),
+            Err(Error::InconsistentKeyPair("encryption"))
+        ));
+        let mut swapped = keys[0].clone();
+        swapped.acct.public = keys[1].acct.public;
+        assert!(matches!(
+            swapped.check_consistency(),
+            Err(Error::InconsistentKeyPair("account"))
+        ));
+        let mut zero = keys[0].clone();
+        zero.acct.secret = AccountSecretKey::default();
+        zero.acct.public = AccountPublicKey::from_affine(PallasA::zero()).unwrap();
+        assert!(matches!(
+            zero.check_consistency(),
+            Err(Error::InconsistentKeyPair("account"))
+        ));
 
         for k in keys {
             let proof = AccountRegistrationProof::<()>::new(&mut rng, &[k], identity).unwrap();

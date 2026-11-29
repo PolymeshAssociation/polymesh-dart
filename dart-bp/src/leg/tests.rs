@@ -11,6 +11,7 @@ use crate::util::{
 };
 use ark_ec::VariableBaseMSM;
 use ark_ec_divisors::curves::{pallas::PallasParams, vesta::VestaParams};
+use ark_ff::Field;
 use ark_pallas::{Affine as PallasA, Fr as PallasScalar, PallasConfig};
 use ark_serialize::CanonicalSerialize;
 use ark_std::UniformRand;
@@ -231,6 +232,46 @@ fn leg_encryption_configs() {
         assert_eq!(a_id, asset_id);
         assert_eq!(amt, amount);
     }
+
+    let mediators = leg_enc.mediators.as_ref().unwrap();
+    for (i, (sk_enc, _)) in keys_enc.iter().enumerate() {
+        let sk_enc_inv = sk_enc.0.inverse().unwrap();
+        assert_eq!(
+            leg_enc
+                .decrypt_given_key_with_limits_given_sk_inv(
+                    &sk_enc_inv,
+                    false,
+                    i,
+                    enc_gen,
+                    None,
+                    None
+                )
+                .unwrap(),
+            leg_enc
+                .decrypt_given_key(&sk_enc.0, false, i, enc_gen)
+                .unwrap()
+        );
+        for (m, med_key) in mediators.iter().zip(&med_keys) {
+            assert_eq!(m.find_key_index(&sk_enc.0, med_key).unwrap(), i);
+            assert_eq!(
+                m.find_key_index_given_sk_inv(&sk_enc_inv, med_key).unwrap(),
+                i
+            );
+        }
+    }
+    let (sk_other, _) = keygen_enc(&mut rng, enc_key_gen);
+    assert!(
+        mediators[0]
+            .find_key_index(&sk_other.0, &med_keys[0])
+            .is_err()
+    );
+
+    let mut without_r4 = leg_enc.clone();
+    without_r4.eph_pk_enc_keys[0].r4 = None;
+    assert!(matches!(
+        without_r4.decrypt_given_key(&keys_enc[0].0.0, false, 0, enc_gen),
+        Err(Error::MissingAssetIdEphemeralKey)
+    ));
 
     for (i, (sk_enc, _)) in keys_public_enc.iter().enumerate() {
         let (s_pk, r_pk, a_id, amt) = leg_enc

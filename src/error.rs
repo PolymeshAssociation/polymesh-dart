@@ -1,6 +1,6 @@
 use thiserror::Error;
 
-use polymesh_dart_common::{AssetId, MediatorId};
+use polymesh_dart_common::{AssetId, Balance, MediatorId};
 
 use crate::{ChildIndex, LeafIndex, NodeIndex, NodeLevel};
 use ark_std::{format, string::String};
@@ -102,6 +102,23 @@ pub enum Error {
     /// Leg decryption error.
     #[error("Leg decryption error: {0}")]
     LegDecryptionError(String),
+
+    /// The secret key is zero or does not match the public key.
+    #[error("Inconsistent {0} key pair")]
+    InconsistentKeyPair(&'static str),
+
+    /// The encryption key is not an auditor/mediator key of the leg.
+    #[error("Key is not a party to the leg")]
+    NotAParty,
+
+    /// The encryption key is a party to the leg but the amount is above `max_amount`.
+    #[error("Leg amount is above the bound {0}")]
+    AmountExceedsBound(Balance),
+
+    /// The asset-id is revealed and no key index decrypts the amount within `max_amount`, so the
+    /// key is either not a party or the amount is above the bound. Pass `key_index` to tell them apart.
+    #[error("Key is not a party to the leg or the leg amount is above the bound {0}")]
+    NotAPartyOrAmountExceedsBound(Balance),
 
     /// Hex decode error.
     #[error("Hex decode error")]

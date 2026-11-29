@@ -5,7 +5,7 @@ use codec::{Decode, DecodeWithMemTracking, Encode, MaxEncodedLen};
 use scale_info::TypeInfo;
 
 use ark_serialize::{CanonicalDeserialize, CanonicalSerialize};
-use ark_std::{string::String, vec::Vec};
+use ark_std::{Zero, string::String, vec::Vec};
 
 use bounded_collections::BoundedVec;
 use rand_core::{CryptoRng, RngCore};
@@ -124,6 +124,16 @@ impl EncryptionKeyPair {
             secret: EncryptionSecretKey(enc),
         })
     }
+
+    pub fn check_consistency(&self) -> Result<(), Error> {
+        let sk = self.secret.0.0;
+        if sk.is_zero()
+            || self.public.get_affine()? != (dart_gens().enc_key_gen() * sk).into_affine()
+        {
+            return Err(Error::InconsistentKeyPair("encryption"));
+        }
+        Ok(())
+    }
 }
 
 /// The account public key, which can be shared freely.
@@ -221,6 +231,16 @@ impl AccountKeyPair {
             public: AccountPublicKey::from_bp_key(account_pk)?,
             secret: AccountSecretKey(account),
         })
+    }
+
+    pub fn check_consistency(&self) -> Result<(), Error> {
+        let sk = self.secret.0.0;
+        if sk.is_zero()
+            || self.public.get_affine()? != (dart_gens().sig_key_gen() * sk).into_affine()
+        {
+            return Err(Error::InconsistentKeyPair("account"));
+        }
+        Ok(())
     }
 
     /// Derives commitment randomness from the account secret key, identity, asset ID, and counter.
@@ -340,11 +360,11 @@ pub struct AccountPublicKeys {
 pub struct MasterSeed(BPMasterSeed);
 
 impl MasterSeed {
-    /// From a `0x`-prefixed hex string, or else the string's raw bytes. Not a BIP-39 mnemonic.
+    /// From a `0x`- or `0X`-prefixed hex string, or else the string's raw bytes. Not a BIP-39 mnemonic.
     /// Rejects a seed shorter than `MIN_IKM_LEN` bytes.
     pub fn from_seed(seed: &str) -> Result<Self, Error> {
         // If the seed is a hex string, use it directly; otherwise, use its raw bytes.
-        let seed_bytes = match seed.strip_prefix("0x") {
+        let seed_bytes = match seed.strip_prefix("0x").or_else(|| seed.strip_prefix("0X")) {
             Some(hex_seed) => hex::decode(hex_seed).map_err(|_| Error::HexDecodeError)?,
             None => seed.as_bytes().to_vec(),
         };
@@ -426,6 +446,11 @@ impl AccountKeys {
             enc: self.enc.public,
             acct: self.acct.public,
         }
+    }
+
+    pub fn check_consistency(&self) -> Result<(), Error> {
+        self.enc.check_consistency()?;
+        self.acct.check_consistency()
     }
 }
 

@@ -46,6 +46,18 @@ pub enum Error {
     #[error("Decryption failed: {0}")]
     DecryptionFailed(String),
 
+    /// Decrypted amount has no discrete log in `[0, max_amount]`.
+    #[error("Decrypted amount is not in [0, {0}]")]
+    AmountNotInRange(Balance),
+
+    /// Decrypted asset-id has no discrete log in `[0, max_asset_id]`.
+    #[error("Decrypted asset-id is not in [0, {0}]")]
+    AssetIdNotInRange(AssetId),
+
+    /// Asset-id is encrypted but the ephemeral public key for it is missing.
+    #[error("Missing ephemeral public key for asset-id decryption")]
+    MissingAssetIdEphemeralKey,
+
     /// Invalid mediator or auditor.
     #[error("Invalid mediator or auditor: {0}")]
     InvalidMediatorOrAuditor(String),

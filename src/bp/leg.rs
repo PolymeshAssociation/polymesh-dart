@@ -84,9 +84,8 @@ impl core::str::FromStr for SettlementRef {
     type Err = hex::FromHexError;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        let offset = if s.starts_with("0x") { 2 } else { 0 };
         let mut buf = [0u8; 32];
-        hex::decode_to_slice(&s[offset..], &mut buf[..])?;
+        hex::decode_to_slice(strip_hex_prefix(s), &mut buf[..])?;
         Ok(SettlementRef(buf))
     }
 }
@@ -1580,6 +1579,14 @@ impl LegEncrypted {
     /// This call is for auditors/mediators to attempt decryption of the leg using their keys.
     ///
     /// Investors should use `try_decrypt` instead.
+    ///
+    /// Errors with `NotAParty` when the key is not an auditor/mediator key of the leg, and with
+    /// `AmountExceedsBound` when it is but the amount is above `max_amount`. A key whose asset-id is
+    /// above `max_asset_id` is reported as `NotAParty`. When the asset-id is revealed and neither
+    /// `key_index` nor a mediator match for `affirmation_key` identifies the key, only the amount can,
+    /// so a failure is `NotAPartyOrAmountExceedsBound`. A mediator match overrides `key_index`. With
+    /// the asset-id revealed, `key_index` is trusted to be the key's index, so a wrong `key_index`
+    /// errors with `AmountExceedsBound`.
     pub fn try_decrypt_with_key(
         &self,
         keys: &EncryptionKeyPair,
@@ -1590,66 +1597,66 @@ impl LegEncrypted {
     ) -> Result<(Leg, LegRole), Error> {
         let enc_gen = dart_gens().leg_asset_value_gen();
         let leg_enc = self.decode()?;
-        let (key_index, (sender, receiver, asset_id, amount)) = if let Some(key_index) = key_index {
-            // The key index is provided, use it directly.
-            (
-                key_index,
-                leg_enc.decrypt_given_key_with_limits(
-                    &keys.secret.0.0,
-                    false,
-                    key_index,
-                    enc_gen,
-                    max_asset_id,
-                    max_amount,
-                )?,
-            )
-        } else {
-            // No key index provided, try all key indices until one works.
-            let max_keys = leg_enc.eph_pk_enc_keys.len();
-            let mut idx = 0;
-            loop {
-                if let Ok(res) = leg_enc.decrypt_given_key_with_limits(
-                    &keys.secret.0.0,
+        let sk_inv = invert_secret_key(&keys.secret.0.0)?;
+
+        let mediator = match affirmation_key {
+            Some(affirmation_key) => {
+                find_mediator_given_sk_inv(&leg_enc, &sk_inv, &affirmation_key.get_affine()?)
+            }
+            None => None,
+        };
+
+        let (key_indices, key_index_known) = match (mediator, key_index) {
+            // Either key index was given or its learnt since its a mediator
+            (Some((_, idx)), _) | (None, Some(idx)) => (idx..idx + 1, true),
+            // Look in all possible encryptions
+            (None, None) => (0..leg_enc.eph_pk_enc_keys.len(), false),
+        };
+
+        // Since asset-id is decrypted first, decrypting the asset-id encryption successfully in a hidden
+        // asset id leg means the key is correct.
+        let amount_identifies_key = key_index_known || !leg_enc.is_asset_id_revealed();
+        let mut amount_not_in_range = None;
+        for idx in key_indices {
+            let (sender, receiver, asset_id, amount) = match leg_enc
+                .decrypt_given_key_with_limits_given_sk_inv(
+                    &sk_inv,
                     false,
                     idx,
                     enc_gen,
                     max_asset_id,
                     max_amount,
                 ) {
-                    break (idx, res);
+                Ok(decrypted) => decrypted,
+                Err(polymesh_dart_bp::Error::AssetIdNotInRange(_)) => continue,
+                Err(polymesh_dart_bp::Error::AmountNotInRange(max)) => {
+                    if amount_identifies_key {
+                        return Err(Error::AmountExceedsBound(max));
+                    } else {
+                        amount_not_in_range = Some(max);
+                        continue;
+                    }
                 }
-                idx += 1;
-                if idx >= max_keys {
-                    return Err(Error::LegDecryptionError(
-                        "Failed to decrypt leg with provided key".to_string(),
-                    ));
-                }
-            }
-        };
-
-        let index = match (affirmation_key, leg_enc.mediators.as_ref()) {
-            (Some(affirmation_key), Some(mediators)) => {
-                let affirmation_key = affirmation_key.get_affine()?;
-                mediators
-                    .iter()
-                    .position(|m| m.find_key_index(&keys.secret.0.0, &affirmation_key).is_ok())
-            }
-            _ => None,
-        };
-        let leg_role = if let Some(key_index) = index {
-            LegRole::mediator(key_index as u8)
-        } else {
-            LegRole::auditor(key_index as u8)
-        };
-        Ok((
-            Leg {
-                sender: EncryptionPublicKey::from_affine(sender)?,
-                receiver: EncryptionPublicKey::from_affine(receiver)?,
-                asset_id, // TODO: Make it Option, need to change Leg then
-                amount,
-            },
-            leg_role,
-        ))
+                Err(e) => return Err(e.into()),
+            };
+            let leg_role = match mediator {
+                Some((med_idx, _)) => LegRole::mediator(med_idx as u8),
+                None => LegRole::auditor(idx as u8),
+            };
+            return Ok((
+                Leg {
+                    sender: EncryptionPublicKey::from_affine(sender)?,
+                    receiver: EncryptionPublicKey::from_affine(receiver)?,
+                    asset_id, // TODO: Make it Option, need to change Leg then
+                    amount,
+                },
+                leg_role,
+            ));
+        }
+        Err(match amount_not_in_range {
+            Some(max) => Error::NotAPartyOrAmountExceedsBound(max),
+            None => Error::NotAParty,
+        })
     }
 
     /// Try to decrypt the leg as either sender or receiver.
@@ -1841,6 +1848,20 @@ impl LegEncrypted {
             amount,
         })
     }
+
+    /// `(mediator index, encryption key index)` of the mediator entry that encrypts
+    /// `affirmation_key` for `keys`, or `None` when `keys` is not a mediator of the leg.
+    pub fn find_mediator(
+        &self,
+        keys: &EncryptionKeyPair,
+        affirmation_key: &AccountPublicKey,
+    ) -> Result<Option<(usize, usize)>, Error> {
+        Ok(find_mediator_given_sk_inv(
+            &self.decode()?,
+            &*invert_secret_key(&keys.secret.0.0)?,
+            &affirmation_key.get_affine()?,
+        ))
+    }
 }
 
 impl MediatorEncryption {
@@ -1851,4 +1872,29 @@ impl MediatorEncryption {
     pub fn decode(&self) -> Result<bp_leg::MediatorEncryption<PallasA>, Error> {
         self.0.decode()
     }
+}
+
+/// `(mediator index, encryption key index)` of the mediator entry that encrypts `affirmation_key`
+/// for the encryption secret key `sk_inv^{-1}`.
+fn find_mediator_given_sk_inv(
+    leg_enc: &bp_leg::LegEncryption<PallasA>,
+    sk_inv: &PallasScalar,
+    affirmation_key: &PallasA,
+) -> Option<(usize, usize)> {
+    leg_enc
+        .mediators
+        .as_ref()?
+        .iter()
+        .enumerate()
+        .find_map(|(med_idx, m)| {
+            m.find_key_index_given_sk_inv(sk_inv, affirmation_key)
+                .ok()
+                .map(|key_idx| (med_idx, key_idx))
+        })
+}
+
+fn invert_secret_key(sk: &PallasScalar) -> Result<Zeroizing<PallasScalar>, Error> {
+    Ok(Zeroizing::new(
+        sk.inverse().ok_or(polymesh_dart_bp::Error::InvertingZero)?,
+    ))
 }

@@ -1,4 +1,4 @@
-//! Batched leg scanning at the wrapper boundary.
+//! Leg scanning and auditor/mediator decryption at the wrapper boundary.
 
 use polymesh_dart::*;
 use polymesh_dart_bp::leg::{LegEncConfig, PartyVisibility};
@@ -12,14 +12,77 @@ fn encrypt_leg(
     amount: Balance,
     visibility: PartyVisibility,
     reveal_asset_id: bool,
+    asset_enc_keys: Vec<PallasA>,
+    asset_med_keys: Vec<PallasA>,
 ) -> LegEncrypted {
     let cfg = LegEncConfig {
         visibility,
         reveal_asset_id,
     };
     let leg = Leg::new(sender, receiver, asset_id, amount).unwrap();
-    let (_leg, leg_enc, _r) = leg.encrypt(rng, cfg, vec![], vec![], vec![]).unwrap();
+    let (_leg, leg_enc, _r) = leg
+        .encrypt(rng, cfg, asset_enc_keys, asset_med_keys, vec![])
+        .unwrap();
     leg_enc
+}
+
+const ASSET_ID: AssetId = 9;
+const AMOUNT: Balance = 5_000;
+
+struct LegEnc {
+    sender: EncryptionPublicKey,
+    receiver: EncryptionPublicKey,
+    auditor: AccountKeys,
+    mediator: AccountKeys,
+    outsider: AccountKeys,
+    leg_enc: LegEncrypted,
+}
+
+fn leg_enc(reveal_asset_id: bool) -> LegEnc {
+    let mut rng = rand::thread_rng();
+    let sender = AccountKeys::rand(&mut rng).unwrap();
+    let receiver = AccountKeys::rand(&mut rng).unwrap();
+    let auditor = AccountKeys::rand(&mut rng).unwrap();
+    let mediator = AccountKeys::rand(&mut rng).unwrap();
+    let outsider = AccountKeys::rand(&mut rng).unwrap();
+    let leg_enc = encrypt_leg(
+        &mut rng,
+        sender.public_keys().enc,
+        receiver.public_keys().enc,
+        ASSET_ID,
+        AMOUNT,
+        PartyVisibility::FullVisibility,
+        reveal_asset_id,
+        vec![
+            auditor.enc.public.get_affine().unwrap(),
+            mediator.enc.public.get_affine().unwrap(),
+        ],
+        vec![mediator.acct.public.get_affine().unwrap()],
+    );
+    LegEnc {
+        sender: sender.public_keys().enc,
+        receiver: receiver.public_keys().enc,
+        auditor,
+        mediator,
+        outsider,
+        leg_enc,
+    }
+}
+
+fn decrypt(
+    f: &LegEnc,
+    keys: &AccountKeys,
+    key_index: Option<usize>,
+    affirmation_key: bool,
+    max_amount: Option<Balance>,
+) -> Result<(Leg, LegRole), Error> {
+    f.leg_enc.try_decrypt_with_key(
+        &keys.enc,
+        key_index,
+        affirmation_key.then_some(&keys.acct.public),
+        None,
+        max_amount,
+    )
 }
 
 #[test]
@@ -51,6 +114,8 @@ fn try_decrypt_does_not_decrypt_amount_on_foreign_legs() {
             1000 + i as Balance,
             PartyVisibility::FullVisibility,
             true,
+            vec![],
+            vec![],
         ));
     }
 
@@ -80,6 +145,8 @@ fn is_party_identifies_sender_and_receiver() {
             500,
             PartyVisibility::FullVisibility,
             reveal_asset_id,
+            vec![],
+            vec![],
         );
         for (keys, expected) in [
             (&a_keys, Some(LegRole::sender())),
@@ -91,4 +158,111 @@ fn is_party_identifies_sender_and_receiver() {
             assert_eq!(role, leg.try_decrypt(keys).map(|(_, role)| role));
         }
     }
+}
+
+#[test]
+fn decrypt_error_types() {
+    let bound = Some(2 * AMOUNT);
+    let small = Some(AMOUNT - 1);
+
+    // Hidden asset id.
+    let le = leg_enc(false);
+    let find_mediator = |keys: &AccountKeys| {
+        le.leg_enc
+            .find_mediator(&keys.enc, &keys.acct.public)
+            .unwrap()
+    };
+    assert_eq!(find_mediator(&le.mediator), Some((0, 1)));
+    assert_eq!(find_mediator(&le.auditor), None);
+    assert_eq!(find_mediator(&le.outsider), None);
+
+    let (leg, role) = decrypt(&le, &le.auditor, None, false, bound).unwrap();
+    assert_eq!(
+        (leg.sender, leg.receiver, leg.asset_id, leg.amount),
+        (le.sender, le.receiver, ASSET_ID, AMOUNT)
+    );
+    assert_eq!(role, LegRole::auditor(0));
+    let decrypt_with_max_asset_id = |max_asset_id| {
+        le.leg_enc
+            .try_decrypt_with_key(&le.auditor.enc, None, None, Some(max_asset_id), bound)
+    };
+    assert_eq!(
+        decrypt_with_max_asset_id(ASSET_ID).unwrap().1,
+        LegRole::auditor(0)
+    );
+    assert!(matches!(
+        decrypt_with_max_asset_id(ASSET_ID - 1),
+        Err(Error::NotAParty)
+    ));
+    assert!(matches!(
+        decrypt(&le, &le.auditor, Some(2), false, bound),
+        Err(Error::DartBulletproofsError(
+            polymesh_dart_bp::Error::InvalidKeyIndex(2)
+        ))
+    ));
+    let (_, role) = decrypt(&le, &le.mediator, None, true, bound).unwrap();
+    assert_eq!(role, LegRole::mediator(0));
+    let (_, role) = decrypt(&le, &le.mediator, None, false, bound).unwrap();
+    assert_eq!(role, LegRole::auditor(1));
+    let (_, role) = decrypt(&le, &le.mediator, Some(0), true, bound).unwrap();
+    assert_eq!(role, LegRole::mediator(0));
+
+    assert!(matches!(
+        decrypt(&le, &le.outsider, None, true, bound),
+        Err(Error::NotAParty)
+    ));
+    assert!(matches!(
+        decrypt(&le, &le.outsider, Some(0), false, bound),
+        Err(Error::NotAParty)
+    ));
+    assert!(matches!(
+        decrypt(&le, &le.auditor, Some(1), false, bound),
+        Err(Error::NotAParty)
+    ));
+
+    for (keys, affirmation_key) in [
+        (&le.auditor, false),
+        (&le.mediator, true),
+        (&le.mediator, false),
+    ] {
+        assert!(matches!(
+            decrypt(&le, keys, None, affirmation_key, small),
+            Err(Error::AmountExceedsBound(max)) if Some(max) == small
+        ));
+    }
+
+    // Revealed asset id.
+    let le = leg_enc(true);
+    assert_eq!(
+        le.leg_enc
+            .find_mediator(&le.mediator.enc, &le.mediator.acct.public)
+            .unwrap(),
+        None
+    );
+
+    let (leg, role) = decrypt(&le, &le.auditor, None, false, bound).unwrap();
+    assert_eq!(
+        (leg.sender, leg.receiver, leg.asset_id, leg.amount),
+        (le.sender, le.receiver, ASSET_ID, AMOUNT)
+    );
+    assert_eq!(role, LegRole::auditor(0));
+    let (_, role) = decrypt(&le, &le.mediator, None, true, bound).unwrap();
+    assert_eq!(role, LegRole::auditor(1));
+
+    assert!(matches!(
+        decrypt(&le, &le.outsider, None, false, bound),
+        Err(Error::NotAPartyOrAmountExceedsBound(_))
+    ));
+    assert!(matches!(
+        decrypt(&le, &le.auditor, None, false, small),
+        Err(Error::NotAPartyOrAmountExceedsBound(_))
+    ));
+    assert!(matches!(
+        decrypt(&le, &le.auditor, Some(0), false, small),
+        Err(Error::AmountExceedsBound(max)) if Some(max) == small
+    ));
+    assert!(matches!(
+        decrypt(&le, &le.outsider, Some(0), false, bound),
+        Err(Error::AmountExceedsBound(max)) if Some(max) == bound
+    ));
 }
