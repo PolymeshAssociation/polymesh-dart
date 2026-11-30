@@ -132,40 +132,21 @@ fn build_instant_proof(
         s.asset_id,
         s.amount,
     )?;
-    let mediators = s
-        .mediator_accts
-        .as_ref()
-        .map(|accts| {
-            accts
-                .iter()
-                .enumerate()
-                .map(|(idx, acct)| {
-                    let med_enc = s.leg_enc.mediator_encryption(idx as MediatorId)?;
-                    let mediator_keys = acct.keys();
-                    MediatorAffirmationProof::new(
-                        rng,
-                        &s.leg_ref,
-                        &med_enc,
-                        &mediator_keys,
-                        idx as MediatorId,
-                        true,
-                    )
-                })
-                .collect::<core::result::Result<Vec<_>, _>>()
-        })
-        .transpose()?
-        .unwrap_or_default();
-
-    Ok(InstantSettlementProof {
-        settlement: s.settlement.clone(),
-        leg_affirmations: vec![InstantSettlementLegAffirmations {
-            sender,
-            receiver,
-            mediators: mediators.try_into().expect("Invalid mediator count"),
-        }]
-        .try_into()
-        .expect("Invalid leg count"),
-    })
+    let mut builder = InstantSettlementProofBuilder::new(s.settlement.clone());
+    builder.add_leg(sender, receiver)?;
+    for (idx, acct) in s.mediator_accts.iter().flatten().enumerate() {
+        let med_enc = s.leg_enc.mediator_encryption(idx as MediatorId)?;
+        let proof = MediatorAffirmationProof::new(
+            rng,
+            &s.leg_ref,
+            &med_enc,
+            &acct.keys(),
+            idx as MediatorId,
+            true,
+        )?;
+        builder.add_mediator_affirmation(s.leg_ref.leg_id(), proof)?;
+    }
+    Ok(builder.build()?)
 }
 
 fn build_batched_proof(

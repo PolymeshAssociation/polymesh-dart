@@ -86,6 +86,8 @@ macro_rules! with_balance {
             odd_prover: Prover<'static, MerlinTranscript, VestaA>,
             nullifier: PallasA,
             updated_commitment: AccountStateCommitment,
+            old_state: AccountState,
+            new_state: AccountState,
             leg_ref: LegRef,
             root_block: BlockNumber,
             _marker: core::marker::PhantomData<C>,
@@ -102,7 +104,7 @@ macro_rules! with_balance {
         {
             pub fn init<R: RngCore + CryptoRng>(
                 rng: &mut R,
-                account_state: &mut AccountAssetState,
+                account_state: &AccountAssetState,
                 leg_ref: &LegRef,
                 leg_enc: &LegEncrypted,
                 amount: Balance,
@@ -121,7 +123,7 @@ macro_rules! with_balance {
 
             pub fn init_with_context<R: RngCore + CryptoRng>(
                 rng: &mut R,
-                account_state: &mut AccountAssetState,
+                account_state: &AccountAssetState,
                 leg_ref: &LegRef,
                 ctx: &[u8],
                 leg_enc: &LegEncrypted,
@@ -129,6 +131,8 @@ macro_rules! with_balance {
                 tree_lookup: &impl CurveTreeLookup<ACCOUNT_TREE_L, ACCOUNT_TREE_M, C>,
             ) -> Result<(Self, AffirmationDeviceRequest), Error> {
                 let state_change = account_state.$state_method(amount)?;
+                let old_state = account_state.current_state.clone();
+                let new_state = AccountState::try_from(state_change.new_state.clone())?;
                 let updated_commitment = state_change.commitment()?;
                 let leaf_path = state_change.get_path(tree_lookup)?;
 
@@ -212,6 +216,8 @@ macro_rules! with_balance {
                         odd_prover,
                         nullifier,
                         updated_commitment,
+                        old_state,
+                        new_state,
                         leg_ref: leg_ref.clone(),
                         root_block,
                         _marker: core::marker::PhantomData,
@@ -220,10 +226,13 @@ macro_rules! with_balance {
                 ))
             }
 
+            /// Completes the proof, then sets the pending state of `account_state`, the state passed to
+            /// `init`.
             pub fn finish<R: RngCore + CryptoRng, T: DartLimits>(
                 mut self,
                 rng: &mut R,
                 device_response: &AffirmationDeviceResponse,
+                account_state: &mut AccountAssetState,
             ) -> Result<$SplitProof<T, C>, Error> {
                 let auth_proof = device_response.0.decode()?;
 
@@ -244,13 +253,15 @@ macro_rules! with_balance {
 
                 let bp_proof = $BPProof::assemble(host_data, balance_proof, auth_proof);
 
-                Ok($SplitProof {
+                let proof = $SplitProof {
                     leg_ref: self.leg_ref,
                     root_block: self.root_block,
                     updated_account_state_commitment: self.updated_commitment,
                     nullifier: AccountStateNullifier::from_affine(self.nullifier)?,
                     inner: BoundedCanonical::wrap(&bp_proof)?,
-                })
+                };
+                account_state.set_pending_state(&self.old_state, self.new_state)?;
+                Ok(proof)
             }
         }
 
@@ -335,7 +346,7 @@ macro_rules! with_balance {
                     &gens,
                 )?;
 
-                protocol.finish(rng, &device_response)
+                protocol.finish(rng, &device_response, account_asset)
             }
 
             pub fn verify<R: RngCore + CryptoRng>(
@@ -536,6 +547,8 @@ macro_rules! no_balance {
             odd_prover: Prover<'static, MerlinTranscript, VestaA>,
             nullifier: PallasA,
             updated_commitment: AccountStateCommitment,
+            old_state: AccountState,
+            new_state: AccountState,
             leg_ref: LegRef,
             root_block: BlockNumber,
             _marker: core::marker::PhantomData<C>,
@@ -552,7 +565,7 @@ macro_rules! no_balance {
         {
             pub fn init<R: RngCore + CryptoRng>(
                 rng: &mut R,
-                account_state: &mut AccountAssetState,
+                account_state: &AccountAssetState,
                 leg_ref: &LegRef,
                 leg_enc: &LegEncrypted,
                 amount: Balance,
@@ -571,7 +584,7 @@ macro_rules! no_balance {
 
             pub fn init_with_context<R: RngCore + CryptoRng>(
                 rng: &mut R,
-                account_state: &mut AccountAssetState,
+                account_state: &AccountAssetState,
                 leg_ref: &LegRef,
                 ctx: &[u8],
                 leg_enc: &LegEncrypted,
@@ -579,6 +592,8 @@ macro_rules! no_balance {
                 tree_lookup: &impl CurveTreeLookup<ACCOUNT_TREE_L, ACCOUNT_TREE_M, C>,
             ) -> Result<(Self, AffirmationDeviceRequest), Error> {
                 let state_change = account_state.$state_method()?;
+                let old_state = account_state.current_state.clone();
+                let new_state = AccountState::try_from(state_change.new_state.clone())?;
                 let updated_commitment = state_change.commitment()?;
                 let leaf_path = state_change.get_path(tree_lookup)?;
 
@@ -662,6 +677,8 @@ macro_rules! no_balance {
                         odd_prover,
                         nullifier,
                         updated_commitment,
+                        old_state,
+                        new_state,
                         leg_ref: leg_ref.clone(),
                         root_block,
                         _marker: core::marker::PhantomData,
@@ -670,10 +687,13 @@ macro_rules! no_balance {
                 ))
             }
 
+            /// Completes the proof, then sets the pending state of `account_state`, the state passed to
+            /// `init`.
             pub fn finish<R: RngCore + CryptoRng, T: DartLimits>(
                 mut self,
                 rng: &mut R,
                 device_response: &AffirmationDeviceResponse,
+                account_state: &mut AccountAssetState,
             ) -> Result<$SplitProof<T, C>, Error> {
                 let auth_proof = device_response.0.decode()?;
 
@@ -694,13 +714,15 @@ macro_rules! no_balance {
 
                 let bp_proof = $BPProof::assemble(host_data, auth_proof);
 
-                Ok($SplitProof {
+                let proof = $SplitProof {
                     leg_ref: self.leg_ref,
                     root_block: self.root_block,
                     updated_account_state_commitment: self.updated_commitment,
                     nullifier: AccountStateNullifier::from_affine(self.nullifier)?,
                     inner: BoundedCanonical::wrap(&bp_proof)?,
-                })
+                };
+                account_state.set_pending_state(&self.old_state, self.new_state)?;
+                Ok(proof)
             }
         }
 
@@ -785,7 +807,7 @@ macro_rules! no_balance {
                     &gens,
                 )?;
 
-                protocol.finish(rng, &device_response)
+                protocol.finish(rng, &device_response, account_asset)
             }
 
             pub fn verify<R: RngCore + CryptoRng>(

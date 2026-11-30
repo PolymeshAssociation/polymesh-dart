@@ -41,6 +41,8 @@ pub struct MintHostProtocol<C: CurveTreeConfig = AccountTreeConfig> {
     pk_enc: EncryptionPublicKey,
     asset_id: AssetId,
     amount: Balance,
+    old_state: AccountState,
+    new_state: AccountState,
     _marker: core::marker::PhantomData<C>,
 }
 
@@ -56,7 +58,7 @@ impl<
     pub fn init<R: RngCore + CryptoRng>(
         rng: &mut R,
         pk: &AccountPublicKeys,
-        account_state: &mut AccountAssetState,
+        account_state: &AccountAssetState,
         amount: Balance,
         nonce: &[u8],
         tree_lookup: &impl CurveTreeLookup<ACCOUNT_TREE_L, ACCOUNT_TREE_M, C>,
@@ -65,6 +67,8 @@ impl<
         let pk_enc = pk.enc.get_affine()?;
 
         let state_change = account_state.mint(amount)?;
+        let old_state = account_state.current_state.clone();
+        let new_state = AccountState::try_from(state_change.new_state.clone())?;
         let updated_commitment = state_change.commitment()?;
         let leaf_path = state_change.get_path(tree_lookup)?;
 
@@ -112,18 +116,23 @@ impl<
                 pk_enc: pk.enc,
                 asset_id: account_state.asset_id(),
                 amount,
+                old_state,
+                new_state,
                 _marker: core::marker::PhantomData,
             },
             device_request,
         ))
     }
 
+    /// Completes the proof, then sets the pending state of `account_state`, the state passed to
+    /// `init`.
     pub fn finish<R: RngCore + CryptoRng, T: DartLimits>(
         mut self,
         rng: &mut R,
         device_response: &AssetMintingDeviceResponse,
         root_block: BlockNumber,
         tree_params: &CurveTreeParameters<C>,
+        account_state: &mut AccountAssetState,
     ) -> Result<AssetMintingProof<T, C>, Error> {
         let auth_proof = device_response.0.0.decode()?;
 
@@ -150,7 +159,7 @@ impl<
             auth_proof: auth_proof_final,
         };
 
-        Ok(AssetMintingProof {
+        let proof = AssetMintingProof {
             pk: self.pk,
             pk_enc: self.pk_enc,
             asset_id: self.asset_id,
@@ -159,6 +168,8 @@ impl<
             updated_account_state_commitment: self.updated_commitment,
             nullifier: AccountStateNullifier::from_affine(self.nullifier)?,
             inner: BoundedCanonical::wrap(&bp_proof)?,
-        })
+        };
+        account_state.set_pending_state(&self.old_state, self.new_state)?;
+        Ok(proof)
     }
 }

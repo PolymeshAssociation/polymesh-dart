@@ -165,6 +165,8 @@ pub struct FeeTopupHostProtocol<C: CurveTreeConfig = FeeAccountTreeConfig> {
     asset_id: AssetId,
     amount: Balance,
     pk: AccountPublicKey,
+    old_state: FeeAccountState,
+    new_state: FeeAccountState,
     _marker: core::marker::PhantomData<C>,
 }
 
@@ -180,13 +182,15 @@ impl<
     pub fn init<R: RngCore + CryptoRng>(
         rng: &mut R,
         pk: &AccountPublicKey,
-        account_state: &mut FeeAccountAssetState,
+        account_state: &FeeAccountAssetState,
         amount: Balance,
         nonce: &[u8],
         tree_lookup: &impl CurveTreeLookup<FEE_ACCOUNT_TREE_L, FEE_ACCOUNT_TREE_M, C>,
     ) -> Result<(Self, FeeAccountDeviceRequest), Error> {
         let pk_affine = pk.get_affine()?;
         let state_change = account_state.topup(amount)?;
+        let old_state = account_state.current_state.clone();
+        let new_state = FeeAccountState::try_from(state_change.new_state.clone())?;
         let updated_commitment = state_change.commitment()?;
         let leaf_path = state_change.get_path(tree_lookup)?;
 
@@ -232,17 +236,22 @@ impl<
                 asset_id: account_state.asset_id(),
                 amount,
                 pk: *pk,
+                old_state,
+                new_state,
                 _marker: core::marker::PhantomData,
             },
             device_request,
         ))
     }
 
+    /// Completes the proof, then sets the pending state of `account_state`, the state passed to
+    /// `init`.
     pub fn finish<R: RngCore + CryptoRng, T: DartLimits>(
         mut self,
         rng: &mut R,
         device_response: &FeeAccountTopupDeviceResponse,
         tree_params: &CurveTreeParameters<C>,
+        account_state: &mut FeeAccountAssetState,
     ) -> Result<FeeAccountTopupProof<T, C>, Error> {
         let auth_proof = device_response.0.0.decode()?;
 
@@ -269,14 +278,16 @@ impl<
             partial,
         };
 
-        Ok(FeeAccountTopupProof {
+        let proof = FeeAccountTopupProof {
             account: self.pk,
             asset_id: self.asset_id,
             amount: self.amount,
             updated_account_state_commitment: self.updated_commitment,
             nullifier: FeeAccountStateNullifier::from_affine(self.nullifier)?,
             inner: BoundedCanonical::wrap(&bp_proof)?,
-        })
+        };
+        account_state.set_pending_state(&self.old_state, self.new_state)?;
+        Ok(proof)
     }
 }
 
@@ -290,6 +301,8 @@ pub struct FeePaymentHostProtocol<C: CurveTreeConfig = FeeAccountTreeConfig> {
     updated_commitment: FeeAccountStateCommitment,
     asset_id: AssetId,
     amount: Balance,
+    old_state: FeeAccountState,
+    new_state: FeeAccountState,
     _marker: core::marker::PhantomData<C>,
 }
 
@@ -304,12 +317,14 @@ impl<
 {
     pub fn init<R: RngCore + CryptoRng>(
         rng: &mut R,
-        account_state: &mut FeeAccountAssetState,
+        account_state: &FeeAccountAssetState,
         amount: Balance,
         nonce: &[u8],
         tree_lookup: &impl CurveTreeLookup<FEE_ACCOUNT_TREE_L, FEE_ACCOUNT_TREE_M, C>,
     ) -> Result<(Self, FeePaymentDeviceRequest), Error> {
         let state_change = account_state.get_payment_state(amount)?;
+        let old_state = account_state.current_state.clone();
+        let new_state = FeeAccountState::try_from(state_change.new_state.clone())?;
         let updated_commitment = state_change.commitment()?;
         let leaf_path = state_change.get_path(tree_lookup)?;
 
@@ -357,18 +372,23 @@ impl<
                 updated_commitment,
                 asset_id: account_state.asset_id(),
                 amount,
+                old_state,
+                new_state,
                 _marker: core::marker::PhantomData,
             },
             device_request,
         ))
     }
 
+    /// Completes the proof, then sets the pending state of `account_state`, the state passed to
+    /// `init`.
     pub fn finish<R: RngCore + CryptoRng, T: DartLimits>(
         mut self,
         rng: &mut R,
         device_response: &FeeAccountPaymentDeviceResponse,
         root_block: BlockNumber,
         tree_params: &CurveTreeParameters<C>,
+        account_state: &mut FeeAccountAssetState,
     ) -> Result<FeeAccountPaymentProof<T, C>, Error> {
         let auth_proof = device_response.0.0.decode()?;
 
@@ -395,13 +415,15 @@ impl<
             commitment_proof,
         };
 
-        Ok(FeeAccountPaymentProof {
+        let proof = FeeAccountPaymentProof {
             asset_id: self.asset_id,
             amount: self.amount,
             root_block: try_block_number(root_block)?,
             updated_account_state_commitment: self.updated_commitment,
             nullifier: FeeAccountStateNullifier::from_affine(self.nullifier)?,
             inner: BoundedCanonical::wrap(&bp_proof)?,
-        })
+        };
+        account_state.set_pending_state(&self.old_state, self.new_state)?;
+        Ok(proof)
     }
 }

@@ -402,16 +402,9 @@ fn test_instant_settlement_with_auditor() -> Result<()> {
         )?;
 
         // Build the instant settlement proof.
-        let instant_settlement = InstantSettlementProof {
-            settlement,
-            leg_affirmations: vec![InstantSettlementLegAffirmations {
-                sender,
-                receiver,
-                mediators: Default::default(),
-            }]
-            .try_into()
-            .expect("Invalid leg count"),
-        };
+        let mut builder = InstantSettlementProofBuilder::new(settlement);
+        builder.add_leg(sender, receiver)?;
+        let instant_settlement = builder.build()?;
 
         // Submit and execute the instant settlement.
         let settlement_id = issuer.execute_instant_settlement(&mut chain, instant_settlement)?;

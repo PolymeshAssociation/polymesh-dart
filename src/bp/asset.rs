@@ -334,7 +334,13 @@ impl<
             &DeviceGenerators::from_host(),
         )?;
 
-        let proof = protocol.finish(rng, &device_response, root_block, tree_lookup.params())?;
+        let proof = protocol.finish(
+            rng,
+            &device_response,
+            root_block,
+            tree_lookup.params(),
+            account_asset,
+        )?;
         Ok(proof)
     }
 

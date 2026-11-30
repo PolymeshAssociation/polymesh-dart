@@ -195,6 +195,16 @@ fn decrypt_error_types() {
         Err(Error::NotAParty)
     ));
     assert!(matches!(
+        le.leg_enc.try_decrypt_with_key(
+            &le.mediator.enc,
+            None,
+            Some(&le.mediator.acct.public),
+            Some(ASSET_ID - 1),
+            bound
+        ),
+        Err(Error::AssetIdExceedsBound(max)) if max == ASSET_ID - 1
+    ));
+    assert!(matches!(
         decrypt(&le, &le.auditor, Some(2), false, bound),
         Err(Error::DartBulletproofsError(
             polymesh_dart_bp::Error::InvalidKeyIndex(2)
@@ -259,10 +269,10 @@ fn decrypt_error_types() {
     ));
     assert!(matches!(
         decrypt(&le, &le.auditor, Some(0), false, small),
-        Err(Error::AmountExceedsBound(max)) if Some(max) == small
+        Err(Error::NotAPartyOrAmountExceedsBound(max)) if Some(max) == small
     ));
     assert!(matches!(
         decrypt(&le, &le.outsider, Some(0), false, bound),
-        Err(Error::AmountExceedsBound(max)) if Some(max) == bound
+        Err(Error::NotAPartyOrAmountExceedsBound(max)) if Some(max) == bound
     ));
 }

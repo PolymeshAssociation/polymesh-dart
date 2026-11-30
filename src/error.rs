@@ -1,6 +1,6 @@
 use thiserror::Error;
 
-use polymesh_dart_common::{AssetId, Balance, MediatorId};
+use polymesh_dart_common::{AssetId, Balance, LegId, MediatorId};
 
 use crate::{ChildIndex, LeafIndex, NodeIndex, NodeLevel};
 use ark_std::{format, string::String};
@@ -8,6 +8,7 @@ use dock_crypto_utils::error::UtilsError;
 
 /// The errors that can occur in the Dart protocol.
 #[derive(Debug, Error)]
+#[non_exhaustive]
 pub enum Error {
     /// DART Bulletproofs error.
     #[error("DART Bulletproofs error: {0}")]
@@ -103,9 +104,13 @@ pub enum Error {
     #[error("Leg decryption error: {0}")]
     LegDecryptionError(String),
 
-    /// The secret key is zero or does not match the public key.
-    #[error("Inconsistent {0} key pair")]
-    InconsistentKeyPair(&'static str),
+    /// The key pair's secret key is zero, its public key is not a valid point, or the secret key
+    /// does not match the public key.
+    #[error("Inconsistent {key} key pair: {reason}")]
+    InconsistentKeyPair {
+        key: KeyPairKind,
+        reason: KeyPairInconsistency,
+    },
 
     /// The encryption key is not an auditor/mediator key of the leg.
     #[error("Key is not a party to the leg")]
@@ -116,9 +121,13 @@ pub enum Error {
     AmountExceedsBound(Balance),
 
     /// The asset-id is revealed and no key index decrypts the amount within `max_amount`, so the
-    /// key is either not a party or the amount is above the bound. Pass `key_index` to tell them apart.
+    /// key is either not a party or the amount is above the bound.
     #[error("Key is not a party to the leg or the leg amount is above the bound {0}")]
     NotAPartyOrAmountExceedsBound(Balance),
+
+    /// The encryption key is a mediator key of the leg but the asset-id is above `max_asset_id`.
+    #[error("Leg asset-id is above the bound {0}")]
+    AssetIdExceedsBound(AssetId),
 
     /// Hex decode error.
     #[error("Hex decode error")]
@@ -171,6 +180,38 @@ pub enum Error {
     /// Unsupported number of legs
     #[error("Unsupported number of legs: {0}")]
     UnsupportedNumberOfLegs(usize),
+
+    /// The account state is not the one the proof was started from.
+    #[error("Account state changed since the proof was started")]
+    AccountStateChanged,
+
+    /// The settlement has a different number of legs than the affirmations given for it.
+    #[error("Settlement has {expected} legs but {actual} are given")]
+    LegCountMismatch { expected: usize, actual: usize },
+
+    /// No affirmations are added yet for the leg.
+    #[error("Leg {0} is not added yet")]
+    LegNotAdded(LegId),
+
+    /// The affirmation proof is for a different leg.
+    #[error("Affirmation is not for leg {0}")]
+    AffirmationLegMismatch(LegId),
+
+    /// The mediator affirmation rejects the leg.
+    #[error("Mediator {mediator} rejects leg {leg_id}")]
+    MediatorRejected { leg_id: LegId, mediator: MediatorId },
+
+    /// The leg already has an affirmation from the mediator.
+    #[error("Leg {leg_id} already has an affirmation from mediator {mediator}")]
+    DuplicateMediatorAffirmation { leg_id: LegId, mediator: MediatorId },
+
+    /// The leg has a different number of mediators than the affirmations given for it.
+    #[error("Leg {leg_id} has {expected} mediators but {actual} affirmations are given")]
+    MediatorCountMismatch {
+        leg_id: LegId,
+        expected: usize,
+        actual: usize,
+    },
 }
 
 impl From<UtilsError> for Error {
@@ -185,5 +226,40 @@ impl From<UtilsError> for Error {
 impl From<ark_serialize::SerializationError> for Error {
     fn from(err: ark_serialize::SerializationError) -> Self {
         Error::ArkworksSerializationError(err)
+    }
+}
+
+/// The key pair checked by `check_consistency`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyPairKind {
+    Encryption,
+    Account,
+}
+
+impl core::fmt::Display for KeyPairKind {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(match self {
+            Self::Encryption => "encryption",
+            Self::Account => "account",
+        })
+    }
+}
+
+/// Why `check_consistency` rejected a key pair.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum KeyPairInconsistency {
+    ZeroSecret,
+    InvalidPublicKey,
+    Mismatch,
+}
+
+impl core::fmt::Display for KeyPairInconsistency {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(match self {
+            Self::ZeroSecret => "secret key is zero",
+            Self::InvalidPublicKey => "public key is not a valid point",
+            Self::Mismatch => "secret key does not match public key",
+        })
     }
 }

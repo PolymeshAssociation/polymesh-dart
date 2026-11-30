@@ -187,7 +187,7 @@ pub fn gen_fee_topup_split() {
     let (protocol, device_request) = FeeTopupHostProtocol::<FeeAccountTreeConfig>::init(
         &mut rng,
         &keys.acct.public,
-        &mut fee_state,
+        &fee_state,
         TOPUP_AMOUNT,
         IDENTITY,
         &tree,
@@ -207,7 +207,12 @@ pub fn gen_fee_topup_split() {
 
     let res: FeeAccountTopupDeviceResponse = load_scale_v1(FEE_TOPUP_SPLIT_RESPONSE);
     let proof = protocol
-        .finish::<_, ()>(&mut rng, &res, FeeAccountTreeConfig::parameters())
+        .finish::<_, ()>(
+            &mut rng,
+            &res,
+            FeeAccountTreeConfig::parameters(),
+            &mut fee_state,
+        )
         .unwrap();
     save_scale_v1(FEE_TOPUP_SPLIT_PROOF, &proof);
 }
@@ -234,7 +239,7 @@ pub fn gen_fee_payment_split() {
 
     let (protocol, device_request) = FeePaymentHostProtocol::<FeeAccountTreeConfig>::init(
         &mut rng,
-        &mut fee_state,
+        &fee_state,
         PAYMENT_AMOUNT,
         IDENTITY,
         &tree,
@@ -255,6 +260,7 @@ pub fn gen_fee_payment_split() {
             &res,
             root_block,
             FeeAccountTreeConfig::parameters(),
+            &mut fee_state,
         )
         .unwrap();
     save_scale_v1(FEE_PAYMENT_SPLIT_PROOF, &proof);
@@ -337,7 +343,7 @@ pub fn gen_mint_split() {
     let (protocol, device_request) = MintHostProtocol::<AccountTreeConfig>::init(
         &mut rng,
         &pk,
-        &mut account_state,
+        &account_state,
         MINT_AMOUNT,
         IDENTITY,
         &tree,
@@ -352,7 +358,13 @@ pub fn gen_mint_split() {
     let res: AssetMintingDeviceResponse = load_scale_v1(MINT_SPLIT_RESPONSE);
     let root_block = tree.get_block_number().unwrap();
     let proof = protocol
-        .finish::<_, ()>(&mut rng, &res, root_block, AccountTreeConfig::parameters())
+        .finish::<_, ()>(
+            &mut rng,
+            &res,
+            root_block,
+            AccountTreeConfig::parameters(),
+            &mut account_state,
+        )
         .unwrap();
     save_scale_v1(MINT_SPLIT_PROOF, &proof);
 }
@@ -391,7 +403,7 @@ pub fn gen_sender_affirm_split() {
     let tree = make_account_tree(leaf);
     let (protocol, device_request) = SenderAffirmationHostProtocol::<AccountTreeConfig>::init(
         &mut rng,
-        &mut sender_state,
+        &sender_state,
         &leg_ref,
         &leg_enc,
         SETTLEMENT_AMOUNT,
@@ -406,7 +418,11 @@ pub fn gen_sender_affirm_split() {
         device_request,
         &sender_keys,
         &tree,
-        |res| protocol.finish::<_, ()>(&mut rng, &res).unwrap(),
+        |res| {
+            protocol
+                .finish::<_, ()>(&mut rng, &res, &mut sender_state)
+                .unwrap()
+        },
     );
 }
 
@@ -452,7 +468,7 @@ pub fn gen_receiver_affirm_split() {
     let tree = make_account_tree(leaf);
     let (protocol, device_request) = ReceiverAffirmationHostProtocol::<AccountTreeConfig>::init(
         &mut rng,
-        &mut receiver_state,
+        &receiver_state,
         &leg_ref,
         &leg_enc,
         SETTLEMENT_AMOUNT,
@@ -467,7 +483,11 @@ pub fn gen_receiver_affirm_split() {
         device_request,
         &receiver_keys,
         &tree,
-        |res| protocol.finish::<_, ()>(&mut rng, &res).unwrap(),
+        |res| {
+            protocol
+                .finish::<_, ()>(&mut rng, &res, &mut receiver_state)
+                .unwrap()
+        },
     );
 }
 
@@ -514,7 +534,7 @@ pub fn gen_receiver_revert_affirmation_split() {
     let (protocol, device_request) =
         ReceiverRevertAffirmationHostProtocol::<AccountTreeConfig>::init(
             &mut rng,
-            &mut receiver_state,
+            &receiver_state,
             &leg_ref,
             &leg_enc,
             0,
@@ -528,7 +548,11 @@ pub fn gen_receiver_revert_affirmation_split() {
         device_request,
         &receiver_keys,
         &tree,
-        |res| protocol.finish::<_, ()>(&mut rng, &res).unwrap(),
+        |res| {
+            protocol
+                .finish::<_, ()>(&mut rng, &res, &mut receiver_state)
+                .unwrap()
+        },
     );
 }
 
@@ -577,7 +601,7 @@ pub fn gen_claim_received_split() {
     let tree = make_account_tree(leaf);
     let (protocol, device_request) = ReceiverClaimHostProtocol::<AccountTreeConfig>::init(
         &mut rng,
-        &mut receiver_state,
+        &receiver_state,
         &leg_ref,
         &leg_enc,
         SETTLEMENT_AMOUNT,
@@ -591,7 +615,11 @@ pub fn gen_claim_received_split() {
         device_request,
         &receiver_keys,
         &tree,
-        |res| protocol.finish::<_, ()>(&mut rng, &res).unwrap(),
+        |res| {
+            protocol
+                .finish::<_, ()>(&mut rng, &res, &mut receiver_state)
+                .unwrap()
+        },
     );
 }
 
@@ -639,7 +667,7 @@ pub fn gen_sender_reverse_split() {
     let (protocol, device_request) =
         SenderRevertAffirmationHostProtocol::<AccountTreeConfig>::init(
             &mut rng,
-            &mut sender_state,
+            &sender_state,
             &leg_ref,
             &leg_enc,
             SETTLEMENT_AMOUNT,
@@ -653,7 +681,11 @@ pub fn gen_sender_reverse_split() {
         device_request,
         &sender_keys,
         &tree,
-        |res| protocol.finish::<_, ()>(&mut rng, &res).unwrap(),
+        |res| {
+            protocol
+                .finish::<_, ()>(&mut rng, &res, &mut sender_state)
+                .unwrap()
+        },
     );
 }
 
@@ -700,7 +732,7 @@ pub fn gen_sender_counter_update_split() {
     let tree = make_account_tree(leaf);
     let (protocol, device_request) = SenderCounterUpdateHostProtocol::<AccountTreeConfig>::init(
         &mut rng,
-        &mut sender_state,
+        &sender_state,
         &leg_ref,
         &leg_enc,
         0,
@@ -714,7 +746,11 @@ pub fn gen_sender_counter_update_split() {
         device_request,
         &sender_keys,
         &tree,
-        |res| protocol.finish::<_, ()>(&mut rng, &res).unwrap(),
+        |res| {
+            protocol
+                .finish::<_, ()>(&mut rng, &res, &mut sender_state)
+                .unwrap()
+        },
     );
 }
 
@@ -762,7 +798,7 @@ pub fn gen_instant_sender_affirm_split() {
     let (protocol, device_request) =
         InstantSenderAffirmationHostProtocol::<AccountTreeConfig>::init(
             &mut rng,
-            &mut sender_state,
+            &sender_state,
             &leg_ref,
             &leg_enc,
             SETTLEMENT_AMOUNT,
@@ -776,7 +812,11 @@ pub fn gen_instant_sender_affirm_split() {
         device_request,
         &sender_keys,
         &tree,
-        |res| protocol.finish::<_, ()>(&mut rng, &res).unwrap(),
+        |res| {
+            protocol
+                .finish::<_, ()>(&mut rng, &res, &mut sender_state)
+                .unwrap()
+        },
     );
 }
 
@@ -823,7 +863,7 @@ pub fn gen_instant_receiver_affirm_split() {
     let (protocol, device_request) =
         InstantReceiverAffirmationHostProtocol::<AccountTreeConfig>::init(
             &mut rng,
-            &mut receiver_state,
+            &receiver_state,
             &leg_ref,
             &leg_enc,
             SETTLEMENT_AMOUNT,
@@ -837,7 +877,11 @@ pub fn gen_instant_receiver_affirm_split() {
         device_request,
         &receiver_keys,
         &tree,
-        |res| protocol.finish::<_, ()>(&mut rng, &res).unwrap(),
+        |res| {
+            protocol
+                .finish::<_, ()>(&mut rng, &res, &mut receiver_state)
+                .unwrap()
+        },
     );
 }
 

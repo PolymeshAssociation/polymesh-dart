@@ -41,7 +41,9 @@ pub fn relayer_batch_proof_context(nullifier: &FeeAccountStateNullifier) -> Vec<
 }
 
 /// Canonical submission context for proofs bound to the account that submits a batch without a
-/// relayer, such as an instant or batched settlement.
+/// relayer, such as an instant or batched settlement. The runtime passes the signer's
+/// `AccountId32`, which encodes as its 32 raw bytes, so clients must pass an `AccountId32` or
+/// `[u8; 32]`.
 pub fn non_relayer_batch_proof_context<AccountId: Encode>(account: &AccountId) -> Vec<u8> {
     (b"polymesh/dart/submission/v1".as_slice(), 2u8, account).encode()
 }
@@ -280,7 +282,13 @@ impl FeeAccountAssetStateChange {
 #[derive(Clone, Debug, Encode, Decode, DecodeWithMemTracking)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub struct FeeAccountAssetState {
+    /// State whose commitment is the account's latest leaf in the curve tree. Every new proof
+    /// spends this state.
     pub current_state: FeeAccountState,
+    /// State after the last successful proof, set by that proof and awaiting the transaction's
+    /// result. `commit_pending_state` makes it `current_state` once the chain accepts the
+    /// transaction; set it to `None` if the chain rejects it. A failed proof leaves it unchanged,
+    /// and a new proof replaces it.
     pub pending_state: Option<FeeAccountState>,
 }
 
@@ -337,7 +345,7 @@ impl FeeAccountAssetState {
     }
 
     fn state_change(
-        &mut self,
+        &self,
         update: impl FnOnce(&BPFeeAccountState) -> Result<BPFeeAccountState, Error>,
     ) -> Result<FeeAccountAssetStateChange, Error> {
         let (current_state, current_commitment) = self.bp_current_state()?;
@@ -345,9 +353,6 @@ impl FeeAccountAssetState {
         // Update the state.
         let new_state = update(&current_state)?;
         let new_commitment = new_state.commit(&dart_gens().account_comm_key())?;
-
-        // Set the pending state.
-        self.pending_state = Some(new_state.clone().try_into()?);
 
         Ok(FeeAccountAssetStateChange {
             current_state,
@@ -357,15 +362,26 @@ impl FeeAccountAssetState {
         })
     }
 
-    pub fn topup(&mut self, amount: Balance) -> Result<FeeAccountAssetStateChange, Error> {
+    pub fn topup(&self, amount: Balance) -> Result<FeeAccountAssetStateChange, Error> {
         self.state_change(|state| Ok(state.get_state_for_topup(amount)?))
     }
 
-    pub fn get_payment_state(
-        &mut self,
-        amount: Balance,
-    ) -> Result<FeeAccountAssetStateChange, Error> {
+    pub fn get_payment_state(&self, amount: Balance) -> Result<FeeAccountAssetStateChange, Error> {
         self.state_change(|state| Ok(state.get_state_for_payment(amount)?))
+    }
+
+    /// Sets the pending state to `new_state`, the state after a proof made from `old_state`.
+    /// Errors with `AccountStateChanged` if the current state is not `old_state`.
+    pub fn set_pending_state(
+        &mut self,
+        old_state: &FeeAccountState,
+        new_state: FeeAccountState,
+    ) -> Result<(), Error> {
+        if &self.current_state != old_state {
+            return Err(Error::AccountStateChanged);
+        }
+        self.pending_state = Some(new_state);
+        Ok(())
     }
 
     pub fn commit_pending_state(&mut self) -> Result<bool, Error> {
@@ -619,7 +635,7 @@ impl<
             &DeviceGenerators::from_dart_gens()?,
         )?;
 
-        let proof = protocol.finish(rng, &device_response, tree_lookup.params())?;
+        let proof = protocol.finish(rng, &device_response, tree_lookup.params(), account_state)?;
 
         Ok(proof)
     }
@@ -1098,7 +1114,13 @@ impl<
             ),
         )?;
 
-        let proof = protocol.finish(rng, &device_response, root_block, tree_params)?;
+        let proof = protocol.finish(
+            rng,
+            &device_response,
+            root_block,
+            tree_params,
+            account_state,
+        )?;
         Ok(proof)
     }
 
@@ -1255,6 +1277,20 @@ mod tests {
     use super::*;
     use crate::curve_tree::ProverCurveTree;
     use rand_core::SeedableRng;
+
+    #[test]
+    fn batch_proof_context_encoding() {
+        let nullifier =
+            FeeAccountStateNullifier(CompressedAffine::from_str(&"07".repeat(32)).unwrap());
+        assert_eq!(
+            hex::encode(relayer_batch_proof_context(&nullifier)),
+            "6c706f6c796d6573682f646172742f7375626d697373696f6e2f7631010707070707070707070707070707070707070707070707070707070707070707"
+        );
+        assert_eq!(
+            hex::encode(non_relayer_batch_proof_context(&[9u8; 32])),
+            "6c706f6c796d6573682f646172742f7375626d697373696f6e2f7631020909090909090909090909090909090909090909090909090909090909090909"
+        );
+    }
 
     #[test]
     fn fee_payment_encoded_size_by_tree_height() {

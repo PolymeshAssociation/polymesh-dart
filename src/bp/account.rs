@@ -297,7 +297,13 @@ impl AccountAssetStateChange {
 #[derive(Clone, Debug, Encode, Decode, DecodeWithMemTracking)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub struct AccountAssetState {
+    /// State whose commitment is the account's latest leaf in the curve tree. Every new proof
+    /// spends this state.
     pub current_state: AccountState,
+    /// State after the last successful proof, set by that proof and awaiting the transaction's
+    /// result. `commit_pending_state` makes it `current_state` once the chain accepts the
+    /// transaction; set it to `None` if the chain rejects it. A failed proof leaves it unchanged,
+    /// and a new proof replaces it.
     pub pending_state: Option<AccountState>,
 }
 
@@ -339,7 +345,7 @@ impl AccountAssetState {
     }
 
     fn state_change(
-        &mut self,
+        &self,
         update: impl FnOnce(&BPAccountState) -> Result<BPAccountState, Error>,
     ) -> Result<AccountAssetStateChange, Error> {
         let (current_state, current_commitment) = self.bp_current_state()?;
@@ -347,9 +353,6 @@ impl AccountAssetState {
         // Update the state.
         let new_state = update(&current_state)?;
         let new_commitment = new_state.commit(dart_gens().account_comm_key())?;
-
-        // Set the pending state.
-        self.pending_state = Some(new_state.clone().try_into()?);
 
         Ok(AccountAssetStateChange {
             current_state,
@@ -359,51 +362,65 @@ impl AccountAssetState {
         })
     }
 
-    pub fn mint(&mut self, amount: Balance) -> Result<AccountAssetStateChange, Error> {
+    pub fn mint(&self, amount: Balance) -> Result<AccountAssetStateChange, Error> {
         self.state_change(|state| Ok(state.get_state_for_mint(amount)?))
     }
 
     pub fn get_sender_affirm_state(
-        &mut self,
+        &self,
         amount: Balance,
     ) -> Result<AccountAssetStateChange, Error> {
         self.state_change(|state| Ok(state.get_state_for_send(amount)?))
     }
 
-    pub fn get_receiver_affirm_state(&mut self) -> Result<AccountAssetStateChange, Error> {
+    pub fn get_receiver_affirm_state(&self) -> Result<AccountAssetStateChange, Error> {
         self.state_change(|state| Ok(state.get_state_for_receive()))
     }
 
     pub fn get_instant_sender_affirm_state(
-        &mut self,
+        &self,
         amount: Balance,
     ) -> Result<AccountAssetStateChange, Error> {
         self.state_change(|state| Ok(state.get_state_for_irreversible_send(amount)?))
     }
 
     pub fn get_instant_receiver_affirm_state(
-        &mut self,
+        &self,
         amount: Balance,
     ) -> Result<AccountAssetStateChange, Error> {
         self.state_change(|state| Ok(state.get_state_for_irreversible_receive(amount)?))
     }
 
     pub fn get_state_for_claiming_received(
-        &mut self,
+        &self,
         amount: Balance,
     ) -> Result<AccountAssetStateChange, Error> {
         self.state_change(|state| Ok(state.get_state_for_claiming_received(amount)?))
     }
 
     pub fn get_state_for_reversing_send(
-        &mut self,
+        &self,
         amount: Balance,
     ) -> Result<AccountAssetStateChange, Error> {
         self.state_change(|state| Ok(state.get_state_for_reversing_send(amount)?))
     }
 
-    pub fn get_state_for_decreasing_counter(&mut self) -> Result<AccountAssetStateChange, Error> {
+    pub fn get_state_for_decreasing_counter(&self) -> Result<AccountAssetStateChange, Error> {
         self.state_change(|state| Ok(state.get_state_for_decreasing_counter(None)?))
+    }
+
+    /// Sets the pending state to `new_state`, the state after a proof made from `old_state`.
+    /// Errors with `AccountStateChanged` if the current state is not `old_state`.
+    pub fn set_pending_state(
+        &mut self,
+        old_state: &AccountState,
+        new_state: AccountState,
+    ) -> Result<(), Error> {
+        if &self.current_state != old_state {
+            return Err(Error::AccountStateChanged);
+        }
+        self.pending_state = Some(new_state);
+        Ok(())
     }
 
     pub fn commit_pending_state(&mut self) -> Result<bool, Error> {

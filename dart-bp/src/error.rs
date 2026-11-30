@@ -7,6 +7,7 @@ pub type Result<T, E = Error> = core::result::Result<T, E>;
 
 /// The errors that can occur in the Dart protocol.
 #[derive(Debug, Error)]
+#[non_exhaustive]
 pub enum Error {
     /// Curve tree error.
     #[cfg(feature = "host_proofs")]

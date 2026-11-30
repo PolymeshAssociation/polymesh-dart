@@ -125,12 +125,23 @@ impl EncryptionKeyPair {
         })
     }
 
+    /// Checks that the secret key is non-zero, the public key is a valid point and the public key
+    /// equals `enc_key_gen * sk` for the `enc_key_gen` generator of `dart_gens()`.
     pub fn check_consistency(&self) -> Result<(), Error> {
-        let sk = self.secret.0.0;
-        if sk.is_zero()
-            || self.public.get_affine()? != (dart_gens().enc_key_gen() * sk).into_affine()
-        {
-            return Err(Error::InconsistentKeyPair("encryption"));
+        let inconsistent = |reason| Error::InconsistentKeyPair {
+            key: KeyPairKind::Encryption,
+            reason,
+        };
+        let sk = &self.secret.0.0;
+        if sk.is_zero() {
+            return Err(inconsistent(KeyPairInconsistency::ZeroSecret));
+        }
+        let pk = self
+            .public
+            .get_affine()
+            .map_err(|_| inconsistent(KeyPairInconsistency::InvalidPublicKey))?;
+        if pk != (dart_gens().enc_key_gen() * sk).into_affine() {
+            return Err(inconsistent(KeyPairInconsistency::Mismatch));
         }
         Ok(())
     }
@@ -233,12 +244,23 @@ impl AccountKeyPair {
         })
     }
 
+    /// Checks that the secret key is non-zero, the public key is a valid point and the public key
+    /// equals `sig_key_gen * sk` for the `sig_key_gen` generator of `dart_gens()`.
     pub fn check_consistency(&self) -> Result<(), Error> {
-        let sk = self.secret.0.0;
-        if sk.is_zero()
-            || self.public.get_affine()? != (dart_gens().sig_key_gen() * sk).into_affine()
-        {
-            return Err(Error::InconsistentKeyPair("account"));
+        let inconsistent = |reason| Error::InconsistentKeyPair {
+            key: KeyPairKind::Account,
+            reason,
+        };
+        let sk = &self.secret.0.0;
+        if sk.is_zero() {
+            return Err(inconsistent(KeyPairInconsistency::ZeroSecret));
+        }
+        let pk = self
+            .public
+            .get_affine()
+            .map_err(|_| inconsistent(KeyPairInconsistency::InvalidPublicKey))?;
+        if pk != (dart_gens().sig_key_gen() * sk).into_affine() {
+            return Err(inconsistent(KeyPairInconsistency::Mismatch));
         }
         Ok(())
     }
@@ -448,6 +470,8 @@ impl AccountKeys {
         }
     }
 
+    /// Checks the encryption key pair, then the account key pair, with
+    /// [`EncryptionKeyPair::check_consistency`] and [`AccountKeyPair::check_consistency`].
     pub fn check_consistency(&self) -> Result<(), Error> {
         self.enc.check_consistency()?;
         self.acct.check_consistency()

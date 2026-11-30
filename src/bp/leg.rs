@@ -1581,12 +1581,11 @@ impl LegEncrypted {
     /// Investors should use `try_decrypt` instead.
     ///
     /// Errors with `NotAParty` when the key is not an auditor/mediator key of the leg, and with
-    /// `AmountExceedsBound` when it is but the amount is above `max_amount`. A key whose asset-id is
-    /// above `max_asset_id` is reported as `NotAParty`. When the asset-id is revealed and neither
-    /// `key_index` nor a mediator match for `affirmation_key` identifies the key, only the amount can,
-    /// so a failure is `NotAPartyOrAmountExceedsBound`. A mediator match overrides `key_index`. With
-    /// the asset-id revealed, `key_index` is trusted to be the key's index, so a wrong `key_index`
-    /// errors with `AmountExceedsBound`.
+    /// `AmountExceedsBound` when it is but the amount is above `max_amount`. A mediator match for
+    /// `affirmation_key` overrides `key_index`, and then an asset-id above `max_asset_id` errors with
+    /// `AssetIdExceedsBound`. Otherwise an asset-id above `max_asset_id` is reported as `NotAParty`.
+    /// When the asset-id is revealed, only the amount identifies the key, so a failure is
+    /// `NotAPartyOrAmountExceedsBound`.
     pub fn try_decrypt_with_key(
         &self,
         keys: &EncryptionKeyPair,
@@ -1606,16 +1605,16 @@ impl LegEncrypted {
             None => None,
         };
 
-        let (key_indices, key_index_known) = match (mediator, key_index) {
+        let key_indices = match (mediator, key_index) {
             // Either key index was given or its learnt since its a mediator
-            (Some((_, idx)), _) | (None, Some(idx)) => (idx..idx + 1, true),
+            (Some((_, idx)), _) | (None, Some(idx)) => idx..idx + 1,
             // Look in all possible encryptions
-            (None, None) => (0..leg_enc.eph_pk_enc_keys.len(), false),
+            (None, None) => 0..leg_enc.eph_pk_enc_keys.len(),
         };
 
         // Since asset-id is decrypted first, decrypting the asset-id encryption successfully in a hidden
-        // asset id leg means the key is correct.
-        let amount_identifies_key = key_index_known || !leg_enc.is_asset_id_revealed();
+        // asset id leg means the key is correct. Mediator entries exist only for hidden asset-id legs.
+        let amount_identifies_key = !leg_enc.is_asset_id_revealed();
         let mut amount_not_in_range = None;
         for idx in key_indices {
             let (sender, receiver, asset_id, amount) = match leg_enc
@@ -1628,7 +1627,12 @@ impl LegEncrypted {
                     max_amount,
                 ) {
                 Ok(decrypted) => decrypted,
-                Err(polymesh_dart_bp::Error::AssetIdNotInRange(_)) => continue,
+                Err(polymesh_dart_bp::Error::AssetIdNotInRange(max)) => {
+                    if mediator.is_some() {
+                        return Err(Error::AssetIdExceedsBound(max));
+                    }
+                    continue;
+                }
                 Err(polymesh_dart_bp::Error::AmountNotInRange(max)) => {
                     if amount_identifies_key {
                         return Err(Error::AmountExceedsBound(max));

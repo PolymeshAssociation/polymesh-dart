@@ -17,7 +17,7 @@ mod serde_impl;
 pub use serde_impl::*;
 
 mod error;
-pub use error::Error;
+pub use error::{Error, KeyPairInconsistency, KeyPairKind};
 
 #[cfg(feature = "host_proofs")]
 pub mod curve_tree;
