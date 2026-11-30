@@ -438,6 +438,9 @@ fn verify_v1_batched_account_asset_registration_proof() {
     proof
         .verify(IDENTITY, tree_params, &mut rng, &asset_lookup)
         .unwrap();
+    proof
+        .batched_verify(IDENTITY, tree_params, &mut rng, &asset_lookup)
+        .unwrap();
 }
 
 #[test]
@@ -454,6 +457,9 @@ fn verify_v1_batched_account_asset_registration_proof_with_pk_t() {
     }
     proof
         .verify(IDENTITY, tree_params, &mut rng, &asset_lookup)
+        .unwrap();
+    proof
+        .batched_verify(IDENTITY, tree_params, &mut rng, &asset_lookup)
         .unwrap();
 
     for (reg_proof, ft_keys) in proof.proofs.iter().zip(force_transfer_keys.iter()) {

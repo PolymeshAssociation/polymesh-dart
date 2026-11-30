@@ -116,6 +116,22 @@ pub(crate) fn rng_from_seed(seed: [u8; 32]) -> rand_chacha::ChaCha20Rng {
     rand_chacha::ChaCha20Rng::from_seed(seed)
 }
 
+/// Draws `count` ChaCha20Rngs from `rng`, each seeded with 32 fresh bytes, so items processed in
+/// parallel get independent streams and `rng` advances past them.
+#[cfg(feature = "host_proofs")]
+pub(crate) fn reseed_rngs<R: rand_core::RngCore + rand_core::CryptoRng>(
+    rng: &mut R,
+    count: usize,
+) -> Vec<rand_chacha::ChaCha20Rng> {
+    (0..count)
+        .map(|_| {
+            let mut seed = [0u8; 32];
+            rng.fill_bytes(&mut seed);
+            rng_from_seed(seed)
+        })
+        .collect()
+}
+
 /// Creates a ChaCha20Rng from a string seed by hashing it with Blake2s256.
 #[cfg(feature = "host_proofs")]
 pub(crate) fn rng_from_seed_str(seed: &str) -> rand_chacha::ChaCha20Rng {

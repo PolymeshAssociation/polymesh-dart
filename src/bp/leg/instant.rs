@@ -88,29 +88,9 @@ impl<
     }
 
     /// Verifies the settlement proof and every leg affirmation with `ctx`. Checks the leg
-    /// references and that no mediator affirms a leg twice, verifies the settlement proof against
-    /// `asset_tree`, then each leg's mediator affirmations and the sender and receiver affirmations
-    /// against `account_tree`.
-    #[cfg(feature = "parallel")]
-    pub fn verify_with_context<R: RngCore + CryptoRng + Send + Sync + Clone>(
-        &self,
-        ctx: &[u8],
-        asset_tree: impl ValidateCurveTreeRoot<ASSET_TREE_L, ASSET_TREE_M, C>,
-        account_tree: impl ValidateCurveTreeRoot<ACCOUNT_TREE_L, ACCOUNT_TREE_M, A>,
-        asset_lookup: &AssetKeysLookup,
-        rng: &mut R,
-    ) -> Result<(), Error> {
-        self.check_leg_affirmations(asset_lookup)?;
-        self.settlement
-            .batched_verify_with_context(ctx, asset_tree, asset_lookup, rng)?;
-        self.verify_leg_affirmations(ctx, account_tree, asset_lookup, rng)
-    }
-
-    /// Verifies the settlement proof and every leg affirmation with `ctx`. Checks the leg
-    /// references and that no mediator affirms a leg twice, verifies the settlement proof against
-    /// `asset_tree`, then each leg's mediator affirmations and the sender and receiver affirmations
-    /// against `account_tree`.
-    #[cfg(not(feature = "parallel"))]
+    /// references, the mediator affirmation's count, acceptance and uniqueness, verifies the
+    /// settlement proof against `asset_tree`, then each leg's mediator affirmations and the sender
+    /// and receiver affirmations against `account_tree`.
     pub fn verify_with_context<R: RngCore + CryptoRng>(
         &self,
         ctx: &[u8],
@@ -125,23 +105,50 @@ impl<
         self.verify_leg_affirmations(ctx, account_tree, asset_lookup, rng)
     }
 
-    /// Checks that each leg affirmation references its leg of this settlement, that each leg has
-    /// one mediator affirmation per mediator and all accept, and that no mediator key index repeats
-    /// within a leg.
+    /// Checks that there is one leg affirmation per leg, that every affirmation references its leg
+    /// of this settlement, and that each leg has one accepting affirmation per mediator with no
+    /// mediator key index repeated.
     fn check_leg_affirmations(&self, asset_lookup: &AssetKeysLookup) -> Result<(), Error> {
-        if !self.check_leg_references(asset_lookup) {
-            return Err(Error::InvalidLegReferences);
+        let leg_count = self.settlement.legs.len();
+        if self.leg_affirmations.len() != leg_count {
+            return Err(Error::LegCountMismatch {
+                expected: leg_count,
+                actual: self.leg_affirmations.len(),
+            });
         }
-        for (leg_id, leg_aff) in self.leg_affirmations.iter().enumerate() {
-            for (idx, mediator) in leg_aff.mediators.iter().enumerate() {
+        let settlement = self.settlement.settlement_ref();
+        for (leg_id, (leg_aff, leg)) in self
+            .leg_affirmations
+            .iter()
+            .zip(&self.settlement.legs)
+            .enumerate()
+        {
+            let leg_id = leg_id as LegId;
+            let leg_ref = LegRef::new(settlement, leg_id);
+            if leg_aff.sender.leg_ref != leg_ref || leg_aff.receiver.leg_ref != leg_ref {
+                return Err(Error::AffirmationLegMismatch(leg_id));
+            }
+            let expected = leg.mediator_count(asset_lookup)?;
+            if leg_aff.mediators.len() != expected {
+                return Err(Error::MediatorCountMismatch {
+                    leg_id,
+                    expected,
+                    actual: leg_aff.mediators.len(),
+                });
+            }
+            for (idx, mediator_aff) in leg_aff.mediators.iter().enumerate() {
+                let mediator = mediator_aff.key_index;
+                if mediator_aff.leg_ref != leg_ref {
+                    return Err(Error::AffirmationLegMismatch(leg_id));
+                }
+                if !mediator_aff.accept {
+                    return Err(Error::MediatorRejected { leg_id, mediator });
+                }
                 if leg_aff.mediators[..idx]
                     .iter()
-                    .any(|m| m.key_index == mediator.key_index)
+                    .any(|m| m.key_index == mediator)
                 {
-                    return Err(Error::DuplicateMediatorAffirmation {
-                        leg_id: leg_id as LegId,
-                        mediator: mediator.key_index,
-                    });
+                    return Err(Error::DuplicateMediatorAffirmation { leg_id, mediator });
                 }
             }
         }
@@ -187,52 +194,10 @@ impl<
         Ok(())
     }
 
-    /// Check that all leg affirmations have correct references and all mediators have accepted.
-    ///
-    /// Returns `true` if all leg references are correct and all mediators have accepted, `false` otherwise.
+    /// Returns `true` if every leg has affirmations referencing it and one accepting affirmation per
+    /// mediator with no mediator key index repeated.
     pub fn check_leg_references(&self, asset_lookup: &AssetKeysLookup) -> bool {
-        // Check that the number of legs in the settlement matches the number of leg affirmations.
-        if self.settlement.legs.len() != self.leg_affirmations.len() {
-            return false;
-        }
-
-        let settlement = self.settlement.settlement_ref();
-        for (idx, (leg_aff, leg)) in self
-            .leg_affirmations
-            .iter()
-            .zip(&self.settlement.legs)
-            .enumerate()
-        {
-            let leg_ref = LegRef::new(settlement, idx as LegId);
-            // Check sender leg reference.
-            if leg_aff.sender.leg_ref != leg_ref {
-                return false;
-            }
-            // Check receiver leg reference.
-            if leg_aff.receiver.leg_ref != leg_ref {
-                return false;
-            }
-            // Check the mediator count matches the leg's mediator count.
-            if let Some(mediator_count) = leg.mediator_count(asset_lookup).ok() {
-                if mediator_count != leg_aff.mediators.len() {
-                    return false;
-                }
-            } else {
-                // Failed to get mediator count.
-                return false;
-            }
-            // Check all mediator leg references.
-            for mediator in &leg_aff.mediators {
-                if mediator.leg_ref != leg_ref {
-                    return false;
-                }
-                // Instant settlement requires all mediators to accept.
-                if !mediator.accept {
-                    return false;
-                }
-            }
-        }
-        true
+        self.check_leg_affirmations(asset_lookup).is_ok()
     }
 }
 

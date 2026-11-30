@@ -268,7 +268,49 @@ fn test_instant_settlement_verify() -> Result<()> {
         .unwrap_err();
     assert!(matches!(
         err.downcast_ref::<Error>(),
-        Some(Error::InvalidLegReferences)
+        Some(Error::MediatorRejected { leg_id: 0, .. })
+    ));
+
+    let mut missing_leg = proof.clone();
+    missing_leg.leg_affirmations = Default::default();
+    let err = s
+        .chain
+        .verify_instant_settlement(&missing_leg, &[])
+        .unwrap_err();
+    assert!(matches!(
+        err.downcast_ref::<Error>(),
+        Some(Error::LegCountMismatch {
+            expected: 1,
+            actual: 0
+        })
+    ));
+
+    let mut wrong_leg = proof.clone();
+    wrong_leg.leg_affirmations[0].receiver.leg_ref = LegRef::new(s.settlement.settlement_ref(), 1);
+    let err = s
+        .chain
+        .verify_instant_settlement(&wrong_leg, &[])
+        .unwrap_err();
+    assert!(matches!(
+        err.downcast_ref::<Error>(),
+        Some(Error::AffirmationLegMismatch(0))
+    ));
+
+    let mut missing_mediator = proof.clone();
+    let mut mediators = missing_mediator.leg_affirmations[0].mediators.to_vec();
+    mediators.pop();
+    missing_mediator.leg_affirmations[0].mediators = mediators.try_into().expect("Fewer mediators");
+    let err = s
+        .chain
+        .verify_instant_settlement(&missing_mediator, &[])
+        .unwrap_err();
+    assert!(matches!(
+        err.downcast_ref::<Error>(),
+        Some(Error::MediatorCountMismatch {
+            leg_id: 0,
+            expected: 2,
+            actual: 1
+        })
     ));
 
     let mut swapped = proof.clone();
@@ -276,6 +318,76 @@ fn test_instant_settlement_verify() -> Result<()> {
     mediators.swap(0, 1);
     swapped.leg_affirmations[0].mediators = mediators.try_into().expect("Same mediator count");
     s.chain.verify_instant_settlement(&swapped, &[])?;
+    Ok(())
+}
+
+#[test]
+fn test_instant_settlement_builder_refusals() -> Result<()> {
+    let mut rng = rand::thread_rng();
+    let s = setup_settlement(2)?;
+    let proof = build_instant_proof(&mut rng, &s)?;
+    let leg_aff = &proof.leg_affirmations[0];
+    let new_builder = || InstantSettlementProofBuilder::new(s.settlement.clone());
+    let other_leg_ref = LegRef::new(s.settlement.settlement_ref(), 1);
+
+    assert!(matches!(
+        new_builder().build(),
+        Err(Error::LegCountMismatch {
+            expected: 1,
+            actual: 0
+        })
+    ));
+    assert!(matches!(
+        new_builder().add_mediator_affirmation(0, leg_aff.mediators[0].clone()),
+        Err(Error::LegNotAdded(0))
+    ));
+    let mut wrong_sender = leg_aff.sender.clone();
+    wrong_sender.leg_ref = other_leg_ref.clone();
+    assert!(matches!(
+        new_builder().add_leg(wrong_sender, leg_aff.receiver.clone()),
+        Err(Error::AffirmationLegMismatch(0))
+    ));
+
+    let mut builder = new_builder();
+    builder.add_leg(leg_aff.sender.clone(), leg_aff.receiver.clone())?;
+    assert!(matches!(
+        builder.add_leg(leg_aff.sender.clone(), leg_aff.receiver.clone()),
+        Err(Error::LegCountMismatch {
+            expected: 1,
+            actual: 2
+        })
+    ));
+
+    let mut wrong_mediator = leg_aff.mediators[0].clone();
+    wrong_mediator.leg_ref = other_leg_ref;
+    assert!(matches!(
+        builder.add_mediator_affirmation(0, wrong_mediator),
+        Err(Error::AffirmationLegMismatch(0))
+    ));
+    let mediator = leg_aff.mediators[0].key_index;
+    let mut rejecting = leg_aff.mediators[0].clone();
+    rejecting.accept = false;
+    assert!(matches!(
+        builder.add_mediator_affirmation(0, rejecting),
+        Err(Error::MediatorRejected { leg_id: 0, mediator: m }) if m == mediator
+    ));
+
+    builder.add_mediator_affirmation(0, leg_aff.mediators[0].clone())?;
+    assert!(matches!(
+        builder.add_mediator_affirmation(0, leg_aff.mediators[0].clone()),
+        Err(Error::DuplicateMediatorAffirmation { leg_id: 0, mediator: m }) if m == mediator
+    ));
+    assert!(matches!(
+        builder.clone().build(),
+        Err(Error::MediatorCountMismatch {
+            leg_id: 0,
+            expected: 2,
+            actual: 1
+        })
+    ));
+
+    builder.add_mediator_affirmation(0, leg_aff.mediators[1].clone())?;
+    builder.build()?;
     Ok(())
 }
 

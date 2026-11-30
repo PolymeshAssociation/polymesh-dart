@@ -295,8 +295,19 @@ fn decrypt_error_types() {
         vec![],
         vec![],
     );
-    assert!(matches!(
-        hidden_parties.try_decrypt(&sender),
-        Err(Error::LegDecryptionError(_))
-    ));
+    let (as_sender, _) = hidden_parties.try_decrypt(&sender).unwrap().unwrap();
+    assert_eq!(
+        (
+            as_sender.sender,
+            as_sender.receiver,
+            as_sender.asset_id,
+            as_sender.amount
+        ),
+        (Some(sender.public_keys().enc), None, ASSET_ID, AMOUNT)
+    );
+    let (as_receiver, _) = hidden_parties.try_decrypt(&receiver).unwrap().unwrap();
+    assert_eq!(
+        (as_receiver.sender, as_receiver.receiver, as_receiver.amount),
+        (None, Some(receiver.public_keys().enc), AMOUNT)
+    );
 }

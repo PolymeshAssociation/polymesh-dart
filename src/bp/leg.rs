@@ -279,6 +279,49 @@ pub struct Leg {
     pub amount: Balance,
 }
 
+/// A leg decrypted with the keys of one of its roles. `sender` or `receiver` is `None` when the leg
+/// hides that party's key from the decrypting sender or receiver.
+#[derive(
+    Copy,
+    Clone,
+    Debug,
+    MaxEncodedLen,
+    Encode,
+    Decode,
+    DecodeWithMemTracking,
+    TypeInfo,
+    PartialEq,
+    Eq,
+    Hash,
+)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct DecryptedLeg {
+    /// The sender's encryption public key.
+    #[cfg_attr(feature = "utoipa", schema(value_type = Option<String>, format = Binary, examples("0xceae8587b3e968b9669df8eb715f73bcf3f7a9cd3c61c515a4d80f2ca59c8114")))]
+    pub sender: Option<EncryptionPublicKey>,
+    /// The receiver's encryption public key.
+    #[cfg_attr(feature = "utoipa", schema(value_type = Option<String>, format = Binary, examples("0xceae8587b3e968b9669df8eb715f73bcf3f7a9cd3c61c515a4d80f2ca59c8114")))]
+    pub receiver: Option<EncryptionPublicKey>,
+    /// Asset id.
+    #[cfg_attr(feature = "utoipa", schema(examples(1), value_type = u64))]
+    pub asset_id: AssetId,
+    /// The amount for the asset in the leg.
+    #[cfg_attr(feature = "utoipa", schema(examples(1000), value_type = u64))]
+    pub amount: Balance,
+}
+
+impl From<Leg> for DecryptedLeg {
+    fn from(leg: Leg) -> Self {
+        Self {
+            sender: Some(leg.sender),
+            receiver: Some(leg.receiver),
+            asset_id: leg.asset_id,
+            amount: leg.amount,
+        }
+    }
+}
+
 impl Leg {
     pub fn new(
         sender: EncryptionPublicKey,
@@ -887,51 +930,6 @@ impl<
         asset_ids
     }
 
-    #[cfg(feature = "parallel")]
-    pub fn verify<R: RngCore + CryptoRng + Send + Sync + Clone>(
-        &self,
-        asset_tree: impl ValidateCurveTreeRoot<ASSET_TREE_L, ASSET_TREE_M, C>,
-        asset_lookup: &AssetKeysLookup,
-        rng: &mut R,
-    ) -> Result<(), Error> {
-        self.verify_with_context(&[], asset_tree, asset_lookup, rng)
-    }
-
-    #[cfg(feature = "parallel")]
-    pub fn verify_with_context<R: RngCore + CryptoRng + Send + Sync + Clone>(
-        &self,
-        ctx: &[u8],
-        asset_tree: impl ValidateCurveTreeRoot<ASSET_TREE_L, ASSET_TREE_M, C>,
-        asset_lookup: &AssetKeysLookup,
-        rng: &mut R,
-    ) -> Result<(), Error> {
-        // Get the curve tree root.
-        let root = asset_tree
-            .get_block_root(self.root_block.into())
-            .ok_or_else(|| {
-                log::error!("Invalid root for settlement proof");
-                Error::CurveTreeRootNotFound
-            })?;
-        let root = root.root_node()?;
-        let memo = &*self.memo;
-        if self.legs.len() > LegId::MAX as usize {
-            return Err(Error::UnsupportedNumberOfLegs(self.legs.len()));
-        }
-        let legs_digest = self.legs_digest();
-        // NOTE: If we don't care which leg failed, then leg.verify could accept an RMC
-        self.legs.par_iter().enumerate().try_for_each_init(
-            || rng.clone(),
-            |rng, (idx, leg)| {
-                let operation_ctx =
-                    leg_proof_initial_ctx(memo, self.root_block, &legs_digest, idx as LegId);
-                let composed_ctx = compose_ctx(ctx, &operation_ctx);
-                leg.verify(&composed_ctx, &root, asset_lookup, rng)
-            },
-        )?;
-        Ok(())
-    }
-
-    #[cfg(not(feature = "parallel"))]
     pub fn verify<R: RngCore + CryptoRng>(
         &self,
         asset_tree: impl ValidateCurveTreeRoot<ASSET_TREE_L, ASSET_TREE_M, C>,
@@ -941,7 +939,6 @@ impl<
         self.verify_with_context(&[], asset_tree, asset_lookup, rng)
     }
 
-    #[cfg(not(feature = "parallel"))]
     pub fn verify_with_context<R: RngCore + CryptoRng>(
         &self,
         ctx: &[u8],
@@ -961,89 +958,22 @@ impl<
             return Err(Error::UnsupportedNumberOfLegs(self.legs.len()));
         }
         let legs_digest = self.legs_digest();
-        for (idx, leg) in self.legs.iter().enumerate() {
+        let proof_rngs = reseed_rngs(rng, self.legs.len());
+
+        #[cfg(feature = "parallel")]
+        let legs = self.legs.par_iter().zip(proof_rngs);
+        #[cfg(not(feature = "parallel"))]
+        let legs = self.legs.iter().zip(proof_rngs);
+
+        // NOTE: If we don't care which leg failed, then leg.verify could accept an RMC
+        legs.enumerate().try_for_each(|(idx, (leg, mut leg_rng))| {
             let operation_ctx =
                 leg_proof_initial_ctx(&self.memo, self.root_block, &legs_digest, idx as LegId);
             let composed_ctx = compose_ctx(ctx, &operation_ctx);
-            leg.verify(&composed_ctx, &root, asset_lookup, rng)?;
-        }
-        Ok(())
+            leg.verify(&composed_ctx, &root, asset_lookup, &mut leg_rng)
+        })
     }
 
-    #[cfg(feature = "parallel")]
-    pub fn batched_verify<R: RngCore + CryptoRng + Send + Sync + Clone>(
-        &self,
-        asset_tree: impl ValidateCurveTreeRoot<ASSET_TREE_L, ASSET_TREE_M, C>,
-        asset_lookup: &AssetKeysLookup,
-        rng: &mut R,
-    ) -> Result<(), Error> {
-        self.batched_verify_with_context(&[], asset_tree, asset_lookup, rng)
-    }
-
-    #[cfg(feature = "parallel")]
-    pub fn batched_verify_with_context<R: RngCore + CryptoRng + Send + Sync + Clone>(
-        &self,
-        ctx: &[u8],
-        asset_tree: impl ValidateCurveTreeRoot<ASSET_TREE_L, ASSET_TREE_M, C>,
-        asset_lookup: &AssetKeysLookup,
-        rng: &mut R,
-    ) -> Result<(), Error> {
-        let batch_size = self.legs.len();
-        if batch_size < 2 {
-            return self.verify_with_context(ctx, asset_tree, asset_lookup, rng);
-        }
-
-        // Get the curve tree root.
-        let root = asset_tree
-            .get_block_root(self.root_block.into())
-            .ok_or_else(|| {
-                log::error!("Invalid root for settlement proof");
-                Error::CurveTreeRootNotFound
-            })?;
-        let root = root.root_node()?;
-        let memo = &*self.memo;
-
-        if self.legs.len() > LegId::MAX as usize {
-            return Err(Error::UnsupportedNumberOfLegs(self.legs.len()));
-        }
-        let legs_digest = self.legs_digest();
-
-        let tuples = self
-            .legs
-            .par_iter()
-            .enumerate()
-            .map_init(
-                || rng.clone(),
-                |rng, (idx, leg)| {
-                    let operation_ctx =
-                        leg_proof_initial_ctx(memo, self.root_block, &legs_digest, idx as LegId);
-                    let composed_ctx = compose_ctx(ctx, &operation_ctx);
-                    let guard = RandomizedMultCheckerGuard::new_using_rng(rng);
-                    guard.with_err(Error::RMCVerifyError, |rmc| {
-                        leg.batched_verify(&composed_ctx, &root, asset_lookup, rng, Some(rmc))
-                    })
-                },
-            )
-            .collect::<Result<Vec<_>, Error>>()?;
-
-        let mut even_tuples = Vec::with_capacity(batch_size);
-        let mut odd_tuples = Vec::with_capacity(batch_size);
-        for (even, odd) in tuples {
-            // If any tuple is empty which can happen when asset id is revealed
-            if !even.fixed_point_scalars.is_empty() {
-                even_tuples.push(even);
-            }
-            if !odd.fixed_point_scalars.is_empty() {
-                odd_tuples.push(odd);
-            }
-        }
-
-        Self::batch_verify_tuples(even_tuples, odd_tuples, rng)?;
-
-        Ok(())
-    }
-
-    #[cfg(not(feature = "parallel"))]
     pub fn batched_verify<R: RngCore + CryptoRng>(
         &self,
         asset_tree: impl ValidateCurveTreeRoot<ASSET_TREE_L, ASSET_TREE_M, C>,
@@ -1053,7 +983,6 @@ impl<
         self.batched_verify_with_context(&[], asset_tree, asset_lookup, rng)
     }
 
-    #[cfg(not(feature = "parallel"))]
     pub fn batched_verify_with_context<R: RngCore + CryptoRng>(
         &self,
         ctx: &[u8],
@@ -1077,28 +1006,52 @@ impl<
         if self.legs.len() > LegId::MAX as usize {
             return Err(Error::UnsupportedNumberOfLegs(self.legs.len()));
         }
-
         let legs_digest = self.legs_digest();
+        let leg_ctx = |idx: usize| {
+            let operation_ctx =
+                leg_proof_initial_ctx(&self.memo, self.root_block, &legs_digest, idx as LegId);
+            compose_ctx(ctx, &operation_ctx)
+        };
+
+        #[cfg(feature = "parallel")]
+        let tuples = self
+            .legs
+            .par_iter()
+            .zip(reseed_rngs(rng, batch_size))
+            .enumerate()
+            .map(|(idx, (leg, mut leg_rng))| {
+                let guard = RandomizedMultCheckerGuard::new_using_rng(&mut leg_rng);
+                guard.with_err(Error::RMCVerifyError, |rmc| {
+                    leg.batched_verify(&leg_ctx(idx), &root, asset_lookup, &mut leg_rng, Some(rmc))
+                })
+            })
+            .collect::<Result<Vec<_>, Error>>()?;
+
+        #[cfg(not(feature = "parallel"))]
+        let tuples = {
+            let guard = RandomizedMultCheckerGuard::new_using_rng(rng);
+            guard.with_err(Error::RMCVerifyError, |rmc| {
+                self.legs
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, leg)| {
+                        leg.batched_verify(&leg_ctx(idx), &root, asset_lookup, rng, Some(rmc))
+                    })
+                    .collect::<Result<Vec<_>, Error>>()
+            })?
+        };
+
         let mut even_tuples = Vec::with_capacity(batch_size);
         let mut odd_tuples = Vec::with_capacity(batch_size);
-        let guard = RandomizedMultCheckerGuard::new_using_rng(rng);
-        guard.with_err(Error::RMCVerifyError, |rmc| {
-            for (idx, leg) in self.legs.iter().enumerate() {
-                let operation_ctx =
-                    leg_proof_initial_ctx(&self.memo, self.root_block, &legs_digest, idx as LegId);
-                let composed_ctx = compose_ctx(ctx, &operation_ctx);
-                let (even, odd) =
-                    leg.batched_verify(&composed_ctx, &root, asset_lookup, rng, Some(rmc))?;
-                // If any tuple is empty which can happen when asset id is revealed
-                if !even.fixed_point_scalars.is_empty() {
-                    even_tuples.push(even);
-                }
-                if !odd.fixed_point_scalars.is_empty() {
-                    odd_tuples.push(odd);
-                }
+        for (even, odd) in tuples {
+            // If any tuple is empty which can happen when asset id is revealed
+            if !even.fixed_point_scalars.is_empty() {
+                even_tuples.push(even);
             }
-            Ok(())
-        })?;
+            if !odd.fixed_point_scalars.is_empty() {
+                odd_tuples.push(odd);
+            }
+        }
 
         Self::batch_verify_tuples(even_tuples, odd_tuples, rng)?;
 
@@ -1672,7 +1625,10 @@ impl LegEncrypted {
     /// Auditors and mediators should use `try_decrypt_with_key` instead. Returns `None` when `keys`
     /// is neither the sender nor the receiver. Errors when the leg or `keys` cannot be decoded, or
     /// when the leg fails to decrypt for the identified role.
-    pub fn try_decrypt(&self, keys: &AccountKeys) -> Result<Option<(Leg, LegRole)>, Error> {
+    pub fn try_decrypt(
+        &self,
+        keys: &AccountKeys,
+    ) -> Result<Option<(DecryptedLeg, LegRole)>, Error> {
         let leg_enc = &self.decode()?;
         let pk_enc = keys.enc.public.get_affine()?;
         let role = match leg_enc.identify_role(&keys.enc.secret.0.0, pk_enc)? {
@@ -1765,7 +1721,7 @@ impl LegEncrypted {
     ///
     /// Senders/receivers should use `try_decrypt` instead.
     /// Auditors/mediators should use `try_decrypt_with_key` instead.
-    pub fn decrypt(&self, role: LegRole, keys: &AccountKeys) -> Result<Leg, Error> {
+    pub fn decrypt(&self, role: LegRole, keys: &AccountKeys) -> Result<DecryptedLeg, Error> {
         Self::decrypt_decoded(&self.decode()?, role, keys)
     }
 
@@ -1773,40 +1729,42 @@ impl LegEncrypted {
         leg_enc: &bp_leg::LegEncryption<PallasA>,
         role: LegRole,
         keys: &AccountKeys,
-    ) -> Result<Leg, Error> {
+    ) -> Result<DecryptedLeg, Error> {
         let enc_gen = dart_gens().leg_asset_value_gen();
         let (sender, receiver, asset_id, amount) = match role {
             LegRole {
                 kind: LegRoleKind::Sender,
                 ..
             } => {
-                let (sender, receiver_opt, asset_id, amount) =
+                let (sender, receiver, asset_id, amount) =
                     leg_enc.decrypt_as_sender(&keys.enc.secret.0.0, enc_gen)?;
-                let receiver = receiver_opt.ok_or_else(|| {
-                    Error::LegDecryptionError("Sender cannot see receiver".to_string())
-                })?;
-                (sender, receiver, asset_id, amount)
+                (Some(sender), receiver, asset_id, amount)
             }
             LegRole {
                 kind: LegRoleKind::Receiver,
                 ..
             } => {
-                let (sender_opt, receiver, asset_id, amount) =
+                let (sender, receiver, asset_id, amount) =
                     leg_enc.decrypt_as_receiver(&keys.enc.secret.0.0, enc_gen)?;
-                let sender = sender_opt.ok_or_else(|| {
-                    Error::LegDecryptionError("Receiver cannot see sender".to_string())
-                })?;
-                (sender, receiver, asset_id, amount)
+                (sender, Some(receiver), asset_id, amount)
             }
             LegRole {
                 kind: LegRoleKind::Auditor,
                 index: Some(idx),
-            } => leg_enc.decrypt_given_key(&keys.enc.secret.0.0, false, idx as usize, enc_gen)?,
+            } => {
+                let (sender, receiver, asset_id, amount) = leg_enc.decrypt_given_key(
+                    &keys.enc.secret.0.0,
+                    false,
+                    idx as usize,
+                    enc_gen,
+                )?;
+                (Some(sender), Some(receiver), asset_id, amount)
+            }
             LegRole {
                 kind: LegRoleKind::Mediator,
                 index: Some(idx),
             } => {
-                match leg_enc.mediators.as_ref() {
+                let (sender, receiver, asset_id, amount) = match leg_enc.mediators.as_ref() {
                     Some(med_enc) => {
                         let med_enc = med_enc.get(idx as usize).ok_or_else(|| {
                             Error::LegDecryptionError(format!(
@@ -1840,7 +1798,8 @@ impl LegEncrypted {
                             )
                         })?
                     }
-                }
+                };
+                (Some(sender), Some(receiver), asset_id, amount)
             }
             _ => {
                 return Err(Error::LegDecryptionError(
@@ -1848,9 +1807,9 @@ impl LegEncrypted {
                 ));
             }
         };
-        Ok(Leg {
-            sender: EncryptionPublicKey::from_affine(sender)?,
-            receiver: EncryptionPublicKey::from_affine(receiver)?,
+        Ok(DecryptedLeg {
+            sender: sender.map(EncryptionPublicKey::from_affine).transpose()?,
+            receiver: receiver.map(EncryptionPublicKey::from_affine).transpose()?,
             asset_id,
             amount,
         })
