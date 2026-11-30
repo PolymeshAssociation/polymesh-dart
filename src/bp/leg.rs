@@ -322,6 +322,24 @@ impl From<Leg> for DecryptedLeg {
     }
 }
 
+impl TryFrom<DecryptedLeg> for Leg {
+    type Error = Error;
+
+    /// Errors with `LegDecryptionError` when the sender or receiver key is `None`.
+    fn try_from(leg: DecryptedLeg) -> Result<Self, Error> {
+        Ok(Self {
+            sender: leg.sender.ok_or_else(|| {
+                Error::LegDecryptionError("Receiver cannot see sender".to_string())
+            })?,
+            receiver: leg.receiver.ok_or_else(|| {
+                Error::LegDecryptionError("Sender cannot see receiver".to_string())
+            })?,
+            asset_id: leg.asset_id,
+            amount: leg.amount,
+        })
+    }
+}
+
 impl Leg {
     pub fn new(
         sender: EncryptionPublicKey,
@@ -1622,10 +1640,27 @@ impl LegEncrypted {
     /// and falling back on its error: a wrong-role attempt on a leg with a revealed asset-id runs
     /// the discrete-log solver over the whole balance range on a garbage point.
     ///
+    /// Auditors and mediators should use `try_decrypt_with_key` instead.
+    #[deprecated(
+        since = "1.1.0",
+        note = "use `try_decrypt_partial`, which reports errors and decrypts legs that hide the counterparty"
+    )]
+    pub fn try_decrypt(&self, keys: &AccountKeys) -> Option<(Leg, LegRole)> {
+        let (leg, role) = self.try_decrypt_partial(keys).ok()??;
+        Some((leg.try_into().ok()?, role))
+    }
+
+    /// Try to decrypt the leg as either sender or receiver, returning a [`DecryptedLeg`] where the
+    /// sender or receiver key is `None` when it is hidden from the decrypting party.
+    ///
+    /// The role is settled first with two scalar multiplications rather than by attempting one role
+    /// and falling back on its error: a wrong-role attempt on a leg with a revealed asset-id runs
+    /// the discrete-log solver over the whole balance range on a garbage point.
+    ///
     /// Auditors and mediators should use `try_decrypt_with_key` instead. Returns `None` when `keys`
     /// is neither the sender nor the receiver. Errors when the leg or `keys` cannot be decoded, or
     /// when the leg fails to decrypt for the identified role.
-    pub fn try_decrypt(
+    pub fn try_decrypt_partial(
         &self,
         keys: &AccountKeys,
     ) -> Result<Option<(DecryptedLeg, LegRole)>, Error> {
@@ -1636,7 +1671,10 @@ impl LegEncrypted {
             Some(bp_leg::Role::Receiver) => LegRole::receiver(),
             None => return Ok(None),
         };
-        Ok(Some((Self::decrypt_decoded(leg_enc, role, keys)?, role)))
+        Ok(Some((
+            Self::decrypt_decoded_partial(leg_enc, role, keys)?,
+            role,
+        )))
     }
 
     /// Check if the given key corresponds to a party in this leg.
@@ -1721,11 +1759,45 @@ impl LegEncrypted {
     ///
     /// Senders/receivers should use `try_decrypt` instead.
     /// Auditors/mediators should use `try_decrypt_with_key` instead.
-    pub fn decrypt(&self, role: LegRole, keys: &AccountKeys) -> Result<DecryptedLeg, Error> {
-        Self::decrypt_decoded(&self.decode()?, role, keys)
+    #[deprecated(
+        since = "1.1.0",
+        note = "use `decrypt_partial`, which decrypts legs that hide the counterparty"
+    )]
+    pub fn decrypt(&self, role: LegRole, keys: &AccountKeys) -> Result<Leg, Error> {
+        Self::decrypt_decoded_partial(&self.decode()?, role, keys)?.try_into()
     }
 
+    /// Decrypt the leg using the provided role and account keys, returning a [`DecryptedLeg`]
+    /// where the sender or receiver key is `None` when hidden from the decrypting party.
+    ///
+    /// Only use this if the role is known.
+    /// Senders/receivers should use `try_decrypt_partial` instead.
+    /// Auditors/mediators should use `try_decrypt_with_key` instead.
+    pub fn decrypt_partial(
+        &self,
+        role: LegRole,
+        keys: &AccountKeys,
+    ) -> Result<DecryptedLeg, Error> {
+        Self::decrypt_decoded_partial(&self.decode()?, role, keys)
+    }
+
+    /// Errors with `LegDecryptionError` when the leg hides the counterparty from the sender or
+    /// receiver. `decrypt_decoded_partial` returns such a leg with the hidden key as `None`.
+    #[deprecated(
+        since = "1.1.0",
+        note = "use `decrypt_decoded_partial`, which decrypts legs that hide the counterparty"
+    )]
     pub fn decrypt_decoded(
+        leg_enc: &bp_leg::LegEncryption<PallasA>,
+        role: LegRole,
+        keys: &AccountKeys,
+    ) -> Result<Leg, Error> {
+        Self::decrypt_decoded_partial(leg_enc, role, keys)?.try_into()
+    }
+
+    /// Decrypts a decoded leg for `role`. The sender or receiver key is `None` when the leg hides
+    /// it from the decrypting receiver or sender.
+    pub fn decrypt_decoded_partial(
         leg_enc: &bp_leg::LegEncryption<PallasA>,
         role: LegRole,
         keys: &AccountKeys,

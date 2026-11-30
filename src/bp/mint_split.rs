@@ -41,8 +41,6 @@ pub struct MintHostProtocol<C: CurveTreeConfig = AccountTreeConfig> {
     pk_enc: EncryptionPublicKey,
     asset_id: AssetId,
     amount: Balance,
-    old_state: AccountState,
-    new_state: AccountState,
     _marker: core::marker::PhantomData<C>,
 }
 
@@ -58,81 +56,76 @@ impl<
     pub fn init<R: RngCore + CryptoRng>(
         rng: &mut R,
         pk: &AccountPublicKeys,
-        account_state: &AccountAssetState,
+        account_state: &mut AccountAssetState,
         amount: Balance,
         nonce: &[u8],
         tree_lookup: &impl CurveTreeLookup<ACCOUNT_TREE_L, ACCOUNT_TREE_M, C>,
     ) -> Result<(Self, MintDeviceRequest), Error> {
-        let pk_aff = pk.acct.get_affine()?;
-        let pk_enc = pk.enc.get_affine()?;
+        account_state.rollback_pending_state_on_error(|account_state| {
+            let pk_aff = pk.acct.get_affine()?;
+            let pk_enc = pk.enc.get_affine()?;
 
-        let state_change = account_state.mint(amount)?;
-        let old_state = account_state.current_state.clone();
-        let new_state = AccountState::try_from(state_change.new_state.clone())?;
-        let updated_commitment = state_change.commitment()?;
-        let leaf_path = state_change.get_path(tree_lookup)?;
+            let state_change = account_state.mint(amount)?;
+            let updated_commitment = state_change.commitment()?;
+            let leaf_path = state_change.get_path(tree_lookup)?;
 
-        let root = tree_lookup.root()?;
-        let root = root.root_node()?;
+            let root = tree_lookup.root()?;
+            let root = root.root_node()?;
 
-        let (protocol, mut even_prover, odd_prover, nullifier) =
-            BPMintTxnProofPartialProtocol::init::<_, C::DLogParams0, C::DLogParams1, _>(
-                rng,
-                amount,
-                &state_change.current_state,
-                &state_change.new_state,
-                state_change.new_commitment,
-                leaf_path,
-                &root,
-                nonce,
-                C::parameters(),
-                dart_gens().account_comm_key(),
-            )?;
+            let (protocol, mut even_prover, odd_prover, nullifier) =
+                BPMintTxnProofPartialProtocol::init::<_, C::DLogParams0, C::DLogParams1, _>(
+                    rng,
+                    amount,
+                    &state_change.current_state,
+                    &state_change.new_state,
+                    state_change.new_commitment,
+                    leaf_path,
+                    &root,
+                    nonce,
+                    C::parameters(),
+                    dart_gens().account_comm_key(),
+                )?;
 
-        let challenge_h = even_prover
-            .transcript()
-            .challenge_scalar::<PallasScalar>(TXN_CHALLENGE_LABEL);
-        let challenge_h_bytes = serialize_challenge(&challenge_h)?;
+            let challenge_h = even_prover
+                .transcript()
+                .challenge_scalar::<PallasScalar>(TXN_CHALLENGE_LABEL);
+            let challenge_h_bytes = serialize_challenge(&challenge_h)?;
 
-        let device_request = MintDeviceRequest {
-            challenge_h_bytes,
-            nonce: nonce.to_vec(),
-            pk_aff: CompressedAffine::try_from(pk_aff)?,
-            pk_enc: CompressedAffine::try_from(pk_enc)?,
-            txn_type: DeviceTxnType::Mint {
-                asset_id: account_state.asset_id(),
-                amount,
-            },
-        };
+            let device_request = MintDeviceRequest {
+                challenge_h_bytes,
+                nonce: nonce.to_vec(),
+                pk_aff: CompressedAffine::try_from(pk_aff)?,
+                pk_enc: CompressedAffine::try_from(pk_enc)?,
+                txn_type: DeviceTxnType::Mint {
+                    asset_id: account_state.asset_id(),
+                    amount,
+                },
+            };
 
-        Ok((
-            Self {
-                protocol,
-                even_prover,
-                odd_prover,
-                nullifier,
-                updated_commitment,
-                pk: pk.acct,
-                pk_enc: pk.enc,
-                asset_id: account_state.asset_id(),
-                amount,
-                old_state,
-                new_state,
-                _marker: core::marker::PhantomData,
-            },
-            device_request,
-        ))
+            Ok((
+                Self {
+                    protocol,
+                    even_prover,
+                    odd_prover,
+                    nullifier,
+                    updated_commitment,
+                    pk: pk.acct,
+                    pk_enc: pk.enc,
+                    asset_id: account_state.asset_id(),
+                    amount,
+                    _marker: core::marker::PhantomData,
+                },
+                device_request,
+            ))
+        })
     }
 
-    /// Completes the proof, then sets the pending state of `account_state`, the state passed to
-    /// `init`.
     pub fn finish<R: RngCore + CryptoRng, T: DartLimits>(
         mut self,
         rng: &mut R,
         device_response: &AssetMintingDeviceResponse,
         root_block: BlockNumber,
         tree_params: &CurveTreeParameters<C>,
-        account_state: &mut AccountAssetState,
     ) -> Result<AssetMintingProof<T, C>, Error> {
         let auth_proof = device_response.0.0.decode()?;
 
@@ -159,7 +152,7 @@ impl<
             auth_proof: auth_proof_final,
         };
 
-        let proof = AssetMintingProof {
+        Ok(AssetMintingProof {
             pk: self.pk,
             pk_enc: self.pk_enc,
             asset_id: self.asset_id,
@@ -168,8 +161,6 @@ impl<
             updated_account_state_commitment: self.updated_commitment,
             nullifier: AccountStateNullifier::from_affine(self.nullifier)?,
             inner: BoundedCanonical::wrap(&bp_proof)?,
-        };
-        account_state.set_pending_state(&self.old_state, self.new_state)?;
-        Ok(proof)
+        })
     }
 }

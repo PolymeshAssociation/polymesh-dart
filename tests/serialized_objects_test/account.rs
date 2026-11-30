@@ -68,11 +68,7 @@ pub fn gen_plain_objects() {
 
     // pending_state = Some
     let mut with_pending = account_asset_state;
-    let change = with_pending.mint(MINT_AMOUNT).unwrap();
-    let old_state = with_pending.current_state.clone();
-    with_pending
-        .set_pending_state(&old_state, change.new_state.try_into().unwrap())
-        .unwrap();
+    with_pending.mint(MINT_AMOUNT).unwrap();
     save_scale_v1(ACCOUNT_ASSET_STATE_WITH_PENDING, &with_pending);
 
     // AssetCommitmentData with 1 auditor, 1 mediator
@@ -128,11 +124,7 @@ fn verify_v1_scale_plain_objects() {
 
     // AccountAssetState: with pending
     let mut expected_with_pending = expected_asset_state;
-    let change = expected_with_pending.mint(MINT_AMOUNT).unwrap();
-    let old_state = expected_with_pending.current_state.clone();
-    expected_with_pending
-        .set_pending_state(&old_state, change.new_state.try_into().unwrap())
-        .unwrap();
+    expected_with_pending.mint(MINT_AMOUNT).unwrap();
     let loaded: AccountAssetState = load_scale_v1(ACCOUNT_ASSET_STATE_WITH_PENDING);
     assert_eq!(loaded.current_state, expected_with_pending.current_state);
     assert_eq!(

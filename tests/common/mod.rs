@@ -165,7 +165,7 @@ impl DartUserAccountInner {
     ) -> Result<()> {
         log::info!("Sender decrypts the leg");
         let leg_enc = chain.get_settlement_leg(leg_ref)?.enc.clone();
-        let leg = leg_enc.decrypt(LegRole::sender(), &self.keys)?;
+        let leg = leg_enc.decrypt_partial(LegRole::sender(), &self.keys)?;
 
         if asset_id != leg.asset_id {
             return Err(anyhow!(
@@ -216,7 +216,7 @@ impl DartUserAccountInner {
     ) -> Result<()> {
         log::info!("Receiver decrypts the leg");
         let leg_enc = chain.get_settlement_leg(leg_ref)?.enc.clone();
-        let leg = leg_enc.decrypt(LegRole::receiver(), &self.keys)?;
+        let leg = leg_enc.decrypt_partial(LegRole::receiver(), &self.keys)?;
 
         if asset_id != leg.asset_id {
             return Err(anyhow!(
@@ -266,7 +266,7 @@ impl DartUserAccountInner {
         amount: Balance,
     ) -> Result<InstantSenderAffirmationProof> {
         log::info!("Sender decrypts the leg");
-        let leg = leg_enc.decrypt(LegRole::sender(), &self.keys)?;
+        let leg = leg_enc.decrypt_partial(LegRole::sender(), &self.keys)?;
 
         if asset_id != leg.asset_id {
             return Err(anyhow!(
@@ -320,7 +320,7 @@ impl DartUserAccountInner {
         amount: Balance,
     ) -> Result<InstantReceiverAffirmationProof> {
         log::info!("Receiver decrypts the leg");
-        let leg = leg_enc.decrypt(LegRole::receiver(), &self.keys)?;
+        let leg = leg_enc.decrypt_partial(LegRole::receiver(), &self.keys)?;
 
         if asset_id != leg.asset_id {
             return Err(anyhow!(
@@ -414,7 +414,9 @@ impl DartUserAccountInner {
     ) -> Result<()> {
         log::info!("Mediator decrypts the leg");
         let leg_data = chain.get_settlement_leg(leg_ref)?;
-        let leg = leg_data.enc.decrypt(LegRole::mediator(0), &self.keys)?;
+        let leg = leg_data
+            .enc
+            .decrypt_partial(LegRole::mediator(0), &self.keys)?;
         log::info!("Mediator's view of the leg: {:?}", leg);
 
         // Create the mediator affirmation proof. A leg with a revealed asset-id has no mediator
@@ -441,7 +443,7 @@ impl DartUserAccountInner {
     ) -> Result<DecryptedLeg> {
         log::info!("Decrypting leg for role: {:?}", role);
         let leg_data = chain.get_settlement_leg(leg_ref)?;
-        let leg = leg_data.enc.decrypt(role, &self.keys)?;
+        let leg = leg_data.enc.decrypt_partial(role, &self.keys)?;
         log::info!("Decrypted leg: {:?}", leg);
         Ok(leg)
     }
@@ -455,7 +457,7 @@ impl DartUserAccountInner {
     ) -> Result<()> {
         log::info!("Receiver decrypts the leg for claim");
         let leg_enc = chain.get_settlement_leg(leg_ref)?.enc.clone();
-        let leg = leg_enc.decrypt(LegRole::receiver(), &self.keys)?;
+        let leg = leg_enc.decrypt_partial(LegRole::receiver(), &self.keys)?;
         let asset_id = leg.asset_id;
         let amount = leg.amount;
 
@@ -490,7 +492,7 @@ impl DartUserAccountInner {
         leg_ref: &LegRef,
     ) -> Result<()> {
         let leg_enc = chain.get_settlement_leg(leg_ref)?.enc.clone();
-        let leg = leg_enc.decrypt(LegRole::sender(), &self.keys)?;
+        let leg = leg_enc.decrypt_partial(LegRole::sender(), &self.keys)?;
         let asset_id = leg.asset_id;
 
         // Get the asset state for the account.
@@ -525,7 +527,7 @@ impl DartUserAccountInner {
     ) -> Result<()> {
         log::info!("Sender decrypts the leg for reversal");
         let leg_enc = chain.get_settlement_leg(leg_ref)?.enc.clone();
-        let leg = leg_enc.decrypt(LegRole::sender(), &self.keys)?;
+        let leg = leg_enc.decrypt_partial(LegRole::sender(), &self.keys)?;
         let asset_id = leg.asset_id;
         let amount = leg.amount;
 

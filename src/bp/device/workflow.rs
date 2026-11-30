@@ -146,7 +146,7 @@ pub fn run_register_mint_affirm<D: AuthDevice>(device: &mut D) {
     let (protocol, request) = MintHostProtocol::<AccountTreeConfig>::init(
         &mut rng,
         &pk,
-        &account_state,
+        &mut account_state,
         mint_amount,
         identity,
         &account_tree,
@@ -160,7 +160,6 @@ pub fn run_register_mint_affirm<D: AuthDevice>(device: &mut D) {
             &response,
             root_block,
             AccountTreeConfig::parameters(),
-            &mut account_state,
         )
         .unwrap();
     mint_proof
@@ -184,7 +183,7 @@ pub fn run_register_mint_affirm<D: AuthDevice>(device: &mut D) {
     );
     let (protocol, request) = SenderAffirmationHostProtocol::<AccountTreeConfig>::init(
         &mut rng,
-        &sender_state,
+        &mut sender_state,
         &leg_ref,
         &leg_enc,
         send_amount,
@@ -194,9 +193,7 @@ pub fn run_register_mint_affirm<D: AuthDevice>(device: &mut D) {
     println!("AFFIRM_REQUEST = {} bytes", request.encode().len());
     let response = device.affirm(request).unwrap();
     println!("AFFIRM_RESPONSE = {} bytes", response.encode().len());
-    let affirm_proof = protocol
-        .finish::<_, ()>(&mut rng, &response, &mut sender_state)
-        .unwrap();
+    let affirm_proof = protocol.finish::<_, ()>(&mut rng, &response).unwrap();
     let root = account_tree.root().unwrap();
     affirm_proof.verify(&leg_enc, &root, &mut rng).unwrap();
 }
@@ -239,12 +236,17 @@ pub fn run_fee_register_topup_pay<D: AuthDevice>(device: &mut D) {
 
     // Topup
     let (protocol, request) = FeeTopupHostProtocol::<FeeAccountTreeConfig>::init(
-        &mut rng, &pk, &fee_state, 500, identity, &fee_tree,
+        &mut rng,
+        &pk,
+        &mut fee_state,
+        500,
+        identity,
+        &fee_tree,
     )
     .unwrap();
     let response = device.fee_topup_proof(request).unwrap();
     let topup_proof = protocol
-        .finish::<_, ()>(&mut rng, &response, tree_params, &mut fee_state)
+        .finish::<_, ()>(&mut rng, &response, tree_params)
         .unwrap();
     let root = fee_tree.root().unwrap().root_node().unwrap();
     topup_proof.verify(&mut rng, identity, &root).unwrap();
@@ -261,13 +263,17 @@ pub fn run_fee_register_topup_pay<D: AuthDevice>(device: &mut D) {
 
     // Payment
     let (protocol, request) = FeePaymentHostProtocol::<FeeAccountTreeConfig>::init(
-        &mut rng, &fee_state, 100, identity, &fee_tree,
+        &mut rng,
+        &mut fee_state,
+        100,
+        identity,
+        &fee_tree,
     )
     .unwrap();
     let response = device.fee_payment_proof(request).unwrap();
     let root_block = fee_tree.get_block_number().unwrap();
     let payment_proof = protocol
-        .finish::<_, ()>(&mut rng, &response, root_block, tree_params, &mut fee_state)
+        .finish::<_, ()>(&mut rng, &response, root_block, tree_params)
         .unwrap();
     payment_proof
         .verify(&mut rng, identity, fee_tree.root().unwrap())

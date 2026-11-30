@@ -181,10 +181,6 @@ pub enum Error {
     #[error("Unsupported number of legs: {0}")]
     UnsupportedNumberOfLegs(usize),
 
-    /// The account state is not the one the proof was started from.
-    #[error("Account state changed since the proof was started")]
-    AccountStateChanged,
-
     /// The settlement has a different number of legs than the affirmations given for it.
     #[error("Settlement has {expected} legs but {actual} are given")]
     LegCountMismatch { expected: usize, actual: usize },

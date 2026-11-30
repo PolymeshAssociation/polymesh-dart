@@ -316,32 +316,28 @@ impl<
         tree_lookup: impl CurveTreeLookup<ACCOUNT_TREE_L, ACCOUNT_TREE_M, C>,
         amount: Balance,
     ) -> Result<Self, Error> {
-        let root_block = tree_lookup.get_block_number()?;
+        account_asset.rollback_pending_state_on_error(|account_asset| {
+            let root_block = tree_lookup.get_block_number()?;
 
-        let (protocol, device_request) = MintHostProtocol::<C>::init(
-            rng,
-            &keys.public_keys(),
-            account_asset,
-            amount,
-            identity,
-            &tree_lookup,
-        )?;
+            let (protocol, device_request) = MintHostProtocol::<C>::init(
+                rng,
+                &keys.public_keys(),
+                account_asset,
+                amount,
+                identity,
+                &tree_lookup,
+            )?;
 
-        let device_response = create_mint_auth_proof(
-            rng,
-            &keys.into(),
-            &device_request,
-            &DeviceGenerators::from_host(),
-        )?;
+            let device_response = create_mint_auth_proof(
+                rng,
+                &keys.into(),
+                &device_request,
+                &DeviceGenerators::from_host(),
+            )?;
 
-        let proof = protocol.finish(
-            rng,
-            &device_response,
-            root_block,
-            tree_lookup.params(),
-            account_asset,
-        )?;
-        Ok(proof)
+            let proof = protocol.finish(rng, &device_response, root_block, tree_lookup.params())?;
+            Ok(proof)
+        })
     }
 
     pub fn verify<R: RngCore + CryptoRng>(

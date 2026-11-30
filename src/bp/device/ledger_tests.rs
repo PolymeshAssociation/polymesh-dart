@@ -377,7 +377,7 @@ fn ledger_mint_roundtrip() {
     let (protocol, request) = MintHostProtocol::<AccountTreeConfig>::init(
         &mut rng,
         &pk,
-        &account_state,
+        &mut account_state,
         mint_amount,
         IDENTITY,
         &account_tree,
@@ -418,7 +418,6 @@ fn ledger_mint_roundtrip() {
             &response,
             root_block,
             AccountTreeConfig::parameters(),
-            &mut account_state,
         )
         .unwrap();
     proof
@@ -512,7 +511,7 @@ fn ledger_affirmation_roundtrip() {
 
     let (protocol, request) = SenderAffirmationHostProtocol::<AccountTreeConfig>::init(
         &mut rng,
-        &sender_state,
+        &mut sender_state,
         &leg_ref,
         &leg_enc,
         send_amount,
@@ -525,9 +524,7 @@ fn ledger_affirmation_roundtrip() {
         return;
     };
 
-    let affirm_proof = protocol
-        .finish::<_, ()>(&mut rng, &response, &mut sender_state)
-        .unwrap();
+    let affirm_proof = protocol.finish::<_, ()>(&mut rng, &response).unwrap();
     affirm_proof
         .verify(&leg_enc, &account_tree.root().unwrap(), &mut rng)
         .unwrap();
@@ -556,7 +553,7 @@ fn ledger_receiver_affirmation_roundtrip() {
 
     let (protocol, request) = ReceiverAffirmationHostProtocol::<AccountTreeConfig>::init(
         &mut rng,
-        &receiver_state,
+        &mut receiver_state,
         &leg_ref,
         &leg_enc,
         receive_amount,
@@ -569,9 +566,7 @@ fn ledger_receiver_affirmation_roundtrip() {
         return;
     };
 
-    let affirm_proof = protocol
-        .finish::<_, ()>(&mut rng, &response, &mut receiver_state)
-        .unwrap();
+    let affirm_proof = protocol.finish::<_, ()>(&mut rng, &response).unwrap();
     affirm_proof
         .verify(&leg_enc, &account_tree.root().unwrap(), &mut rng)
         .unwrap();
@@ -600,7 +595,7 @@ fn ledger_receiver_claim_roundtrip() {
 
     let (protocol, request) = ReceiverClaimHostProtocol::<AccountTreeConfig>::init(
         &mut rng,
-        &receiver_state,
+        &mut receiver_state,
         &leg_ref,
         &leg_enc,
         claim_amount,
@@ -613,9 +608,7 @@ fn ledger_receiver_claim_roundtrip() {
         return;
     };
 
-    let proof = protocol
-        .finish::<_, ()>(&mut rng, &response, &mut receiver_state)
-        .unwrap();
+    let proof = protocol.finish::<_, ()>(&mut rng, &response).unwrap();
     proof
         .verify(&leg_enc, &account_tree.root().unwrap(), &mut rng)
         .unwrap();
@@ -643,7 +636,7 @@ fn ledger_sender_counter_update_roundtrip() {
 
     let (protocol, request) = SenderCounterUpdateHostProtocol::<AccountTreeConfig>::init(
         &mut rng,
-        &sender_state,
+        &mut sender_state,
         &leg_ref,
         &leg_enc,
         0,
@@ -657,9 +650,7 @@ fn ledger_sender_counter_update_roundtrip() {
         return;
     };
 
-    let proof = protocol
-        .finish::<_, ()>(&mut rng, &response, &mut sender_state)
-        .unwrap();
+    let proof = protocol.finish::<_, ()>(&mut rng, &response).unwrap();
     proof
         .verify(&leg_enc, &account_tree.root().unwrap(), &mut rng)
         .unwrap();

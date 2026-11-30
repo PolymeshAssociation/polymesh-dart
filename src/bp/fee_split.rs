@@ -165,8 +165,6 @@ pub struct FeeTopupHostProtocol<C: CurveTreeConfig = FeeAccountTreeConfig> {
     asset_id: AssetId,
     amount: Balance,
     pk: AccountPublicKey,
-    old_state: FeeAccountState,
-    new_state: FeeAccountState,
     _marker: core::marker::PhantomData<C>,
 }
 
@@ -182,76 +180,71 @@ impl<
     pub fn init<R: RngCore + CryptoRng>(
         rng: &mut R,
         pk: &AccountPublicKey,
-        account_state: &FeeAccountAssetState,
+        account_state: &mut FeeAccountAssetState,
         amount: Balance,
         nonce: &[u8],
         tree_lookup: &impl CurveTreeLookup<FEE_ACCOUNT_TREE_L, FEE_ACCOUNT_TREE_M, C>,
     ) -> Result<(Self, FeeAccountDeviceRequest), Error> {
-        let pk_affine = pk.get_affine()?;
-        let state_change = account_state.topup(amount)?;
-        let old_state = account_state.current_state.clone();
-        let new_state = FeeAccountState::try_from(state_change.new_state.clone())?;
-        let updated_commitment = state_change.commitment()?;
-        let leaf_path = state_change.get_path(tree_lookup)?;
+        account_state.rollback_pending_state_on_error(|account_state| {
+            let pk_affine = pk.get_affine()?;
+            let state_change = account_state.topup(amount)?;
+            let updated_commitment = state_change.commitment()?;
+            let leaf_path = state_change.get_path(tree_lookup)?;
 
-        let root = tree_lookup.root()?;
-        let root = root.root_node()?;
+            let root = tree_lookup.root()?;
+            let root = root.root_node()?;
 
-        let (protocol, mut even_prover, odd_prover, nullifier) =
-            BPFeeAccountTopupTxnWithoutSkProtocol::init::<_, C::DLogParams0, C::DLogParams1, _>(
-                rng,
-                amount,
-                state_change.current_state,
-                state_change.new_state,
-                state_change.new_commitment,
-                leaf_path,
-                &root,
-                nonce,
-                C::parameters(),
-                dart_gens().account_comm_key(),
-            )?;
+            let (protocol, mut even_prover, odd_prover, nullifier) =
+                BPFeeAccountTopupTxnWithoutSkProtocol::init::<_, C::DLogParams0, C::DLogParams1, _>(
+                    rng,
+                    amount,
+                    state_change.current_state,
+                    state_change.new_state,
+                    state_change.new_commitment,
+                    leaf_path,
+                    &root,
+                    nonce,
+                    C::parameters(),
+                    dart_gens().account_comm_key(),
+                )?;
 
-        let challenge_h = even_prover
-            .transcript()
-            .challenge_scalar::<PallasScalar>(TXN_CHALLENGE_LABEL);
-        let challenge_h_bytes = serialize_challenge(&challenge_h)?;
+            let challenge_h = even_prover
+                .transcript()
+                .challenge_scalar::<PallasScalar>(TXN_CHALLENGE_LABEL);
+            let challenge_h_bytes = serialize_challenge(&challenge_h)?;
 
-        let device_request = FeeAccountDeviceRequest {
-            challenge_h_bytes,
-            nonce: nonce.to_vec(),
-            pk: CompressedAffine::try_from(pk_affine)?,
-            txn_type: DeviceTxnType::FeeAccountTopup {
-                asset_id: account_state.asset_id(),
-                amount,
-            },
-        };
+            let device_request = FeeAccountDeviceRequest {
+                challenge_h_bytes,
+                nonce: nonce.to_vec(),
+                pk: CompressedAffine::try_from(pk_affine)?,
+                txn_type: DeviceTxnType::FeeAccountTopup {
+                    asset_id: account_state.asset_id(),
+                    amount,
+                },
+            };
 
-        Ok((
-            Self {
-                protocol,
-                even_prover,
-                odd_prover,
-                nullifier,
-                updated_commitment,
-                asset_id: account_state.asset_id(),
-                amount,
-                pk: *pk,
-                old_state,
-                new_state,
-                _marker: core::marker::PhantomData,
-            },
-            device_request,
-        ))
+            Ok((
+                Self {
+                    protocol,
+                    even_prover,
+                    odd_prover,
+                    nullifier,
+                    updated_commitment,
+                    asset_id: account_state.asset_id(),
+                    amount,
+                    pk: *pk,
+                    _marker: core::marker::PhantomData,
+                },
+                device_request,
+            ))
+        })
     }
 
-    /// Completes the proof, then sets the pending state of `account_state`, the state passed to
-    /// `init`.
     pub fn finish<R: RngCore + CryptoRng, T: DartLimits>(
         mut self,
         rng: &mut R,
         device_response: &FeeAccountTopupDeviceResponse,
         tree_params: &CurveTreeParameters<C>,
-        account_state: &mut FeeAccountAssetState,
     ) -> Result<FeeAccountTopupProof<T, C>, Error> {
         let auth_proof = device_response.0.0.decode()?;
 
@@ -278,16 +271,14 @@ impl<
             partial,
         };
 
-        let proof = FeeAccountTopupProof {
+        Ok(FeeAccountTopupProof {
             account: self.pk,
             asset_id: self.asset_id,
             amount: self.amount,
             updated_account_state_commitment: self.updated_commitment,
             nullifier: FeeAccountStateNullifier::from_affine(self.nullifier)?,
             inner: BoundedCanonical::wrap(&bp_proof)?,
-        };
-        account_state.set_pending_state(&self.old_state, self.new_state)?;
-        Ok(proof)
+        })
     }
 }
 
@@ -301,8 +292,6 @@ pub struct FeePaymentHostProtocol<C: CurveTreeConfig = FeeAccountTreeConfig> {
     updated_commitment: FeeAccountStateCommitment,
     asset_id: AssetId,
     amount: Balance,
-    old_state: FeeAccountState,
-    new_state: FeeAccountState,
     _marker: core::marker::PhantomData<C>,
 }
 
@@ -317,78 +306,73 @@ impl<
 {
     pub fn init<R: RngCore + CryptoRng>(
         rng: &mut R,
-        account_state: &FeeAccountAssetState,
+        account_state: &mut FeeAccountAssetState,
         amount: Balance,
         nonce: &[u8],
         tree_lookup: &impl CurveTreeLookup<FEE_ACCOUNT_TREE_L, FEE_ACCOUNT_TREE_M, C>,
     ) -> Result<(Self, FeePaymentDeviceRequest), Error> {
-        let state_change = account_state.get_payment_state(amount)?;
-        let old_state = account_state.current_state.clone();
-        let new_state = FeeAccountState::try_from(state_change.new_state.clone())?;
-        let updated_commitment = state_change.commitment()?;
-        let leaf_path = state_change.get_path(tree_lookup)?;
+        account_state.rollback_pending_state_on_error(|account_state| {
+            let state_change = account_state.get_payment_state(amount)?;
+            let updated_commitment = state_change.commitment()?;
+            let leaf_path = state_change.get_path(tree_lookup)?;
 
-        let root = tree_lookup.root()?;
-        let root = root.root_node()?;
+            let root = tree_lookup.root()?;
+            let root = root.root_node()?;
 
-        let (protocol, even_prover, odd_prover, nullifier) =
-            BPFeePaymentSplitProtocol::init::<_, C::DLogParams0, C::DLogParams1>(
-                rng,
-                amount,
-                &state_change.current_state,
-                &state_change.new_state,
-                state_change.new_commitment,
-                leaf_path,
-                &root,
-                nonce,
-                C::parameters(),
-                dart_gens().account_comm_key(),
-            )?;
+            let (protocol, even_prover, odd_prover, nullifier) =
+                BPFeePaymentSplitProtocol::init::<_, C::DLogParams0, C::DLogParams1>(
+                    rng,
+                    amount,
+                    &state_change.current_state,
+                    &state_change.new_state,
+                    state_change.new_commitment,
+                    leaf_path,
+                    &root,
+                    nonce,
+                    C::parameters(),
+                    dart_gens().account_comm_key(),
+                )?;
 
-        let challenge_h_bytes = serialize_challenge(&protocol.challenge_h)?;
-        let rerandomized_leaf = protocol.rerandomized_leaf();
-        let updated_comm_affine = updated_commitment.get_affine()?;
+            let challenge_h_bytes = serialize_challenge(&protocol.challenge_h)?;
+            let rerandomized_leaf = protocol.rerandomized_leaf();
+            let updated_comm_affine = updated_commitment.get_affine()?;
 
-        let device_request = FeePaymentDeviceRequest {
-            challenge_h_bytes,
-            nonce: nonce.to_vec(),
-            auth_rerandomization: WrappedCanonical::wrap(&protocol.auth_rerandomization)?,
-            auth_new_randomness: WrappedCanonical::wrap(&protocol.auth_new_randomness)?,
-            rerandomized_leaf: CompressedAffine::try_from(rerandomized_leaf)?,
-            updated_account_commitment: CompressedAffine::try_from(updated_comm_affine)?,
-            nullifier: CompressedAffine::try_from(nullifier)?,
-            txn_type: DeviceTxnType::FeePayment {
-                asset_id: account_state.asset_id(),
-                amount,
-            },
-        };
+            let device_request = FeePaymentDeviceRequest {
+                challenge_h_bytes,
+                nonce: nonce.to_vec(),
+                auth_rerandomization: WrappedCanonical::wrap(&protocol.auth_rerandomization)?,
+                auth_new_randomness: WrappedCanonical::wrap(&protocol.auth_new_randomness)?,
+                rerandomized_leaf: CompressedAffine::try_from(rerandomized_leaf)?,
+                updated_account_commitment: CompressedAffine::try_from(updated_comm_affine)?,
+                nullifier: CompressedAffine::try_from(nullifier)?,
+                txn_type: DeviceTxnType::FeePayment {
+                    asset_id: account_state.asset_id(),
+                    amount,
+                },
+            };
 
-        Ok((
-            Self {
-                split_protocol: protocol,
-                even_prover,
-                odd_prover,
-                nullifier,
-                updated_commitment,
-                asset_id: account_state.asset_id(),
-                amount,
-                old_state,
-                new_state,
-                _marker: core::marker::PhantomData,
-            },
-            device_request,
-        ))
+            Ok((
+                Self {
+                    split_protocol: protocol,
+                    even_prover,
+                    odd_prover,
+                    nullifier,
+                    updated_commitment,
+                    asset_id: account_state.asset_id(),
+                    amount,
+                    _marker: core::marker::PhantomData,
+                },
+                device_request,
+            ))
+        })
     }
 
-    /// Completes the proof, then sets the pending state of `account_state`, the state passed to
-    /// `init`.
     pub fn finish<R: RngCore + CryptoRng, T: DartLimits>(
         mut self,
         rng: &mut R,
         device_response: &FeeAccountPaymentDeviceResponse,
         root_block: BlockNumber,
         tree_params: &CurveTreeParameters<C>,
-        account_state: &mut FeeAccountAssetState,
     ) -> Result<FeeAccountPaymentProof<T, C>, Error> {
         let auth_proof = device_response.0.0.decode()?;
 
@@ -415,15 +399,13 @@ impl<
             commitment_proof,
         };
 
-        let proof = FeeAccountPaymentProof {
+        Ok(FeeAccountPaymentProof {
             asset_id: self.asset_id,
             amount: self.amount,
             root_block: try_block_number(root_block)?,
             updated_account_state_commitment: self.updated_commitment,
             nullifier: FeeAccountStateNullifier::from_affine(self.nullifier)?,
             inner: BoundedCanonical::wrap(&bp_proof)?,
-        };
-        account_state.set_pending_state(&self.old_state, self.new_state)?;
-        Ok(proof)
+        })
     }
 }

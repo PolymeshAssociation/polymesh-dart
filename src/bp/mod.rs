@@ -116,6 +116,18 @@ pub(crate) fn rng_from_seed(seed: [u8; 32]) -> rand_chacha::ChaCha20Rng {
     rand_chacha::ChaCha20Rng::from_seed(seed)
 }
 
+/// `Send + Sync` with the `parallel` feature, otherwise implemented by every type.
+#[cfg(feature = "parallel")]
+pub trait MaybeSendSync: Send + Sync {}
+#[cfg(feature = "parallel")]
+impl<T: Send + Sync> MaybeSendSync for T {}
+
+/// `Send + Sync` with the `parallel` feature, otherwise implemented by every type.
+#[cfg(not(feature = "parallel"))]
+pub trait MaybeSendSync {}
+#[cfg(not(feature = "parallel"))]
+impl<T> MaybeSendSync for T {}
+
 /// Draws `count` ChaCha20Rngs from `rng`, each seeded with 32 fresh bytes, so items processed in
 /// parallel get independent streams and `rng` advances past them.
 #[cfg(feature = "host_proofs")]
@@ -1202,7 +1214,7 @@ mod tests {
         let (protocol, device_request) = FeeTopupHostProtocol::<FeeAccountTreeConfig>::init(
             &mut rng,
             &keys.acct.public,
-            &account_state,
+            &mut account_state,
             topup_amount,
             ctx,
             &fee_tree,
@@ -1219,7 +1231,7 @@ mod tests {
 
         let tree_params = FeeAccountTreeConfig::parameters();
         let proof = protocol
-            .finish::<_, ()>(&mut rng, &device_response, tree_params, &mut account_state)
+            .finish::<_, ()>(&mut rng, &device_response, tree_params)
             .unwrap();
 
         let root = fee_tree.root().unwrap().root_node().unwrap();
@@ -1317,7 +1329,7 @@ mod tests {
 
         let (protocol, device_request) = FeePaymentHostProtocol::<FeeAccountTreeConfig>::init(
             &mut rng,
-            &fee_state,
+            &mut fee_state,
             payment_amount,
             ctx,
             &fee_tree,
@@ -1338,13 +1350,7 @@ mod tests {
         let root_block = fee_tree.get_block_number().unwrap();
         let tree_params = FeeAccountTreeConfig::parameters();
         let proof = protocol
-            .finish::<_, ()>(
-                &mut rng,
-                &device_response,
-                root_block,
-                tree_params,
-                &mut fee_state,
-            )
+            .finish::<_, ()>(&mut rng, &device_response, root_block, tree_params)
             .unwrap();
 
         proof.verify(&mut rng, ctx, root).unwrap();
@@ -1824,7 +1830,7 @@ mod tests {
         let (protocol, device_request) = MintHostProtocol::<AccountTreeConfig>::init(
             &mut rng,
             &pk,
-            &account_state,
+            &mut account_state,
             mint_amount,
             ctx,
             &account_tree,
@@ -1839,13 +1845,7 @@ mod tests {
         let root_block = account_tree.get_block_number().unwrap();
         let tree_params = AccountTreeConfig::parameters();
         let proof: AssetMintingProof<()> = protocol
-            .finish(
-                &mut rng,
-                &device_response,
-                root_block,
-                tree_params,
-                &mut account_state,
-            )
+            .finish(&mut rng, &device_response, root_block, tree_params)
             .unwrap();
 
         proof.verify(ctx, root, &mut rng).unwrap();
@@ -2125,7 +2125,7 @@ mod tests {
             let (protocol, device_request) =
                 SenderAffirmationHostProtocol::<AccountTreeConfig>::init(
                     &mut rng,
-                    &sender_state,
+                    &mut sender_state,
                     &leg_ref,
                     &leg_enc,
                     amount,
@@ -2151,7 +2151,7 @@ mod tests {
             );
 
             let proof = protocol
-                .finish::<_, ()>(&mut rng, &device_response, &mut sender_state)
+                .finish::<_, ()>(&mut rng, &device_response)
                 .unwrap();
 
             let root = account_tree.root().unwrap();
@@ -2198,7 +2198,7 @@ mod tests {
             let (protocol, device_request) =
                 ReceiverAffirmationHostProtocol::<AccountTreeConfig>::init(
                     &mut rng,
-                    &receiver_state,
+                    &mut receiver_state,
                     &leg_ref,
                     &leg_enc,
                     amount,
@@ -2224,7 +2224,7 @@ mod tests {
             );
 
             let proof = protocol
-                .finish::<_, ()>(&mut rng, &device_response, &mut receiver_state)
+                .finish::<_, ()>(&mut rng, &device_response)
                 .unwrap();
 
             let root = account_tree.root().unwrap();
@@ -2267,7 +2267,7 @@ mod tests {
 
             let (protocol, device_request) = ReceiverClaimHostProtocol::<AccountTreeConfig>::init(
                 &mut rng,
-                &receiver_state,
+                &mut receiver_state,
                 &leg_ref,
                 &leg_enc,
                 amount,
@@ -2287,7 +2287,7 @@ mod tests {
                 anchor_gen,
             );
             let proof = protocol
-                .finish::<_, ()>(&mut rng, &device_response, &mut receiver_state)
+                .finish::<_, ()>(&mut rng, &device_response)
                 .unwrap();
 
             let root = account_tree.root().unwrap();
@@ -2331,7 +2331,7 @@ mod tests {
             let (protocol, device_request) =
                 SenderRevertAffirmationHostProtocol::<AccountTreeConfig>::init(
                     &mut rng,
-                    &sender_state,
+                    &mut sender_state,
                     &leg_ref,
                     &leg_enc,
                     amount,
@@ -2351,7 +2351,7 @@ mod tests {
                 anchor_gen,
             );
             let proof = protocol
-                .finish::<_, ()>(&mut rng, &device_response, &mut sender_state)
+                .finish::<_, ()>(&mut rng, &device_response)
                 .unwrap();
 
             let root = account_tree.root().unwrap();
@@ -2396,7 +2396,7 @@ mod tests {
             let (protocol, device_request) =
                 SenderCounterUpdateHostProtocol::<AccountTreeConfig>::init(
                     &mut rng,
-                    &sender_state,
+                    &mut sender_state,
                     &leg_ref,
                     &leg_enc,
                     amount,
@@ -2416,7 +2416,7 @@ mod tests {
                 anchor_gen,
             );
             let proof = protocol
-                .finish::<_, ()>(&mut rng, &device_response, &mut sender_state)
+                .finish::<_, ()>(&mut rng, &device_response)
                 .unwrap();
 
             let root = account_tree.root().unwrap();
@@ -2476,7 +2476,7 @@ mod tests {
             let (protocol, device_request) =
                 ReceiverRevertAffirmationHostProtocol::<AccountTreeConfig>::init(
                     &mut rng,
-                    &receiver_state,
+                    &mut receiver_state,
                     &leg_ref,
                     &leg_enc,
                     amount,
@@ -2496,7 +2496,7 @@ mod tests {
                 anchor_gen,
             );
             let proof = protocol
-                .finish::<_, ()>(&mut rng, &device_response, &mut receiver_state)
+                .finish::<_, ()>(&mut rng, &device_response)
                 .unwrap();
 
             let root = account_tree.root().unwrap();
@@ -2540,7 +2540,7 @@ mod tests {
             let (protocol, device_request) =
                 InstantSenderAffirmationHostProtocol::<AccountTreeConfig>::init(
                     &mut rng,
-                    &sender_state,
+                    &mut sender_state,
                     &leg_ref,
                     &leg_enc,
                     amount,
@@ -2560,7 +2560,7 @@ mod tests {
                 anchor_gen,
             );
             let proof = protocol
-                .finish::<_, ()>(&mut rng, &device_response, &mut sender_state)
+                .finish::<_, ()>(&mut rng, &device_response)
                 .unwrap();
 
             let root = account_tree.root().unwrap();
@@ -2603,7 +2603,7 @@ mod tests {
             let (protocol, device_request) =
                 InstantReceiverAffirmationHostProtocol::<AccountTreeConfig>::init(
                     &mut rng,
-                    &receiver_state,
+                    &mut receiver_state,
                     &leg_ref,
                     &leg_enc,
                     amount,
@@ -2623,7 +2623,7 @@ mod tests {
                 anchor_gen,
             );
             let proof = protocol
-                .finish::<_, ()>(&mut rng, &device_response, &mut receiver_state)
+                .finish::<_, ()>(&mut rng, &device_response)
                 .unwrap();
 
             let root = account_tree.root().unwrap();
@@ -2638,7 +2638,7 @@ mod tests {
     }
 
     #[test]
-    fn failed_proof_leaves_no_pending_state() {
+    fn failed_proof_restores_pending_state() {
         let mut rng = rand_chacha::ChaCha20Rng::from_seed([11u8; 32]);
         let mut account_tree =
             ProverCurveTree::<ACCOUNT_TREE_L, ACCOUNT_TREE_M, AccountTreeConfig>::new(
@@ -2646,7 +2646,7 @@ mod tests {
             )
             .unwrap();
         let keys = AccountKeys::rand(&mut rng).unwrap();
-        let ctx = b"failed_proof_leaves_no_pending_state";
+        let ctx = b"failed_proof_restores_pending_state";
         let (_, mut state) = AccountAssetRegistrationProof::<()>::new(
             &mut rng,
             &keys,
@@ -2659,28 +2659,72 @@ mod tests {
         .unwrap();
         state.commit_pending_state().unwrap();
 
-        // The account commitment is not in the tree yet.
+        // The account commitment is not in the tree yet, so the proof fails after the state
+        // change.
         assert!(
             AssetMintingProof::<(), _>::new(&mut rng, &keys, ctx, &mut state, &account_tree, 10)
                 .is_err()
         );
         assert!(state.pending_state.is_none());
 
+        state.mint(5).unwrap();
+        let earlier_pending_state = state.pending_state.clone();
+        assert!(
+            AssetMintingProof::<(), _>::new(&mut rng, &keys, ctx, &mut state, &account_tree, 10)
+                .is_err()
+        );
+        assert_eq!(state.pending_state, earlier_pending_state);
+
         account_tree
             .insert(state.current_commitment().unwrap().as_leaf_value().unwrap())
             .unwrap();
-        let old_state = state.current_state.clone();
+        let balance = state.current_state.balance;
         AssetMintingProof::<(), _>::new(&mut rng, &keys, ctx, &mut state, &account_tree, 10)
             .unwrap();
-        let pending = state.pending_state.clone().unwrap();
-        assert_eq!(pending.balance, old_state.balance + 10);
+        assert_eq!(state.pending_state.unwrap().balance, balance + 10);
+    }
 
-        let mut other = state.clone();
-        other.commit_pending_state().unwrap();
-        assert!(matches!(
-            other.set_pending_state(&old_state, pending),
-            Err(Error::AccountStateChanged)
-        ));
+    #[test]
+    fn failed_batched_topup_restores_pending_states() {
+        let mut rng = rand::rngs::StdRng::seed_from_u64(0);
+        let ctx = b"failed_batched_topup_restores_pending_states";
+        let mut fee_tree =
+            ProverCurveTree::<FEE_ACCOUNT_TREE_L, FEE_ACCOUNT_TREE_M, FeeAccountTreeConfig>::new(
+                FEE_ACCOUNT_TREE_HEIGHT,
+            )
+            .unwrap();
+        let keys: Vec<_> = (0..2)
+            .map(|_| AccountKeys::rand(&mut rng).unwrap())
+            .collect();
+        let states: Vec<_> = keys
+            .iter()
+            .map(|k| FeeAccountAssetState::new(&mut rng, &k.acct.public, 0, 1000).unwrap())
+            .collect();
+        // Only the first account is in the tree, so its topup proof succeeds and the second fails.
+        fee_tree
+            .insert(
+                states[0]
+                    .current_commitment()
+                    .unwrap()
+                    .as_leaf_value()
+                    .unwrap(),
+            )
+            .unwrap();
+        fee_tree.store_root().unwrap();
+
+        let mut topups: Vec<(&AccountKeyPair, Balance, FeeAccountAssetState)> = keys
+            .iter()
+            .zip(states)
+            .map(|(k, state)| (&k.acct, 500, state))
+            .collect();
+        assert!(
+            BatchedFeeAccountTopupProof::<()>::new(&mut rng, &mut topups, ctx, &fee_tree).is_err()
+        );
+        assert!(
+            topups
+                .iter()
+                .all(|(_, _, state)| state.pending_state.is_none())
+        );
     }
 
     #[test]

@@ -300,10 +300,11 @@ pub struct AccountAssetState {
     /// State whose commitment is the account's latest leaf in the curve tree. Every new proof
     /// spends this state.
     pub current_state: AccountState,
-    /// State after the last successful proof, set by that proof and awaiting the transaction's
-    /// result. `commit_pending_state` makes it `current_state` once the chain accepts the
-    /// transaction; set it to `None` if the chain rejects it. A failed proof leaves it unchanged,
-    /// and a new proof replaces it.
+    /// State after the last state change, awaiting the result of the transaction carrying its
+    /// proof. A state change sets it and a new one replaces it. A proof constructor that errors
+    /// restores the value it had before the call. `commit_pending_state` makes it
+    /// `current_state` once the chain accepts the transaction; set it to `None` if the chain
+    /// rejects it.
     pub pending_state: Option<AccountState>,
 }
 
@@ -345,7 +346,7 @@ impl AccountAssetState {
     }
 
     fn state_change(
-        &self,
+        &mut self,
         update: impl FnOnce(&BPAccountState) -> Result<BPAccountState, Error>,
     ) -> Result<AccountAssetStateChange, Error> {
         let (current_state, current_commitment) = self.bp_current_state()?;
@@ -353,6 +354,9 @@ impl AccountAssetState {
         // Update the state.
         let new_state = update(&current_state)?;
         let new_commitment = new_state.commit(dart_gens().account_comm_key())?;
+
+        // Set the pending state.
+        self.pending_state = Some(new_state.clone().try_into()?);
 
         Ok(AccountAssetStateChange {
             current_state,
@@ -362,65 +366,64 @@ impl AccountAssetState {
         })
     }
 
-    pub fn mint(&self, amount: Balance) -> Result<AccountAssetStateChange, Error> {
+    pub fn mint(&mut self, amount: Balance) -> Result<AccountAssetStateChange, Error> {
         self.state_change(|state| Ok(state.get_state_for_mint(amount)?))
     }
 
     pub fn get_sender_affirm_state(
-        &self,
+        &mut self,
         amount: Balance,
     ) -> Result<AccountAssetStateChange, Error> {
         self.state_change(|state| Ok(state.get_state_for_send(amount)?))
     }
 
-    pub fn get_receiver_affirm_state(&self) -> Result<AccountAssetStateChange, Error> {
+    pub fn get_receiver_affirm_state(&mut self) -> Result<AccountAssetStateChange, Error> {
         self.state_change(|state| Ok(state.get_state_for_receive()))
     }
 
     pub fn get_instant_sender_affirm_state(
-        &self,
+        &mut self,
         amount: Balance,
     ) -> Result<AccountAssetStateChange, Error> {
         self.state_change(|state| Ok(state.get_state_for_irreversible_send(amount)?))
     }
 
     pub fn get_instant_receiver_affirm_state(
-        &self,
+        &mut self,
         amount: Balance,
     ) -> Result<AccountAssetStateChange, Error> {
         self.state_change(|state| Ok(state.get_state_for_irreversible_receive(amount)?))
     }
 
     pub fn get_state_for_claiming_received(
-        &self,
+        &mut self,
         amount: Balance,
     ) -> Result<AccountAssetStateChange, Error> {
         self.state_change(|state| Ok(state.get_state_for_claiming_received(amount)?))
     }
 
     pub fn get_state_for_reversing_send(
-        &self,
+        &mut self,
         amount: Balance,
     ) -> Result<AccountAssetStateChange, Error> {
         self.state_change(|state| Ok(state.get_state_for_reversing_send(amount)?))
     }
 
-    pub fn get_state_for_decreasing_counter(&self) -> Result<AccountAssetStateChange, Error> {
+    pub fn get_state_for_decreasing_counter(&mut self) -> Result<AccountAssetStateChange, Error> {
         self.state_change(|state| Ok(state.get_state_for_decreasing_counter(None)?))
     }
 
-    /// Sets the pending state to `new_state`, the state after a proof made from `old_state`.
-    /// Errors with `AccountStateChanged` if the current state is not `old_state`.
-    pub fn set_pending_state(
+    /// Runs `f` and, if it errors, restores `pending_state` to its value before the call.
+    pub fn rollback_pending_state_on_error<T>(
         &mut self,
-        old_state: &AccountState,
-        new_state: AccountState,
-    ) -> Result<(), Error> {
-        if &self.current_state != old_state {
-            return Err(Error::AccountStateChanged);
+        f: impl FnOnce(&mut Self) -> Result<T, Error>,
+    ) -> Result<T, Error> {
+        let pending_state = self.pending_state.clone();
+        let result = f(self);
+        if result.is_err() {
+            self.pending_state = pending_state;
         }
-        self.pending_state = Some(new_state);
-        Ok(())
+        result
     }
 
     pub fn commit_pending_state(&mut self) -> Result<bool, Error> {
@@ -445,7 +448,6 @@ pub struct BatchedAccountAssetRegistrationProof<T: DartLimits = ()> {
 
 impl<T: DartLimits> BatchedAccountAssetRegistrationProof<T> {
     /// Generate a new batched account asset registration proof.
-    #[cfg(feature = "parallel")]
     pub fn new<R: RngCore + CryptoRng>(
         rng: &mut R,
         account_assets: &[(
@@ -457,10 +459,14 @@ impl<T: DartLimits> BatchedAccountAssetRegistrationProof<T> {
         identity: &[u8],
         tree_params: &CurveTreeParameters<AccountTreeConfig>,
     ) -> Result<(Self, Vec<AccountAssetState>), Error> {
-        let proofs_and_states = account_assets
-            .par_iter()
-            .zip(reseed_rngs(rng, account_assets.len()))
-            .with_min_len(4)
+        let proof_rngs = reseed_rngs(rng, account_assets.len());
+
+        #[cfg(feature = "parallel")]
+        let account_assets = account_assets.par_iter().zip(proof_rngs).with_min_len(4);
+        #[cfg(not(feature = "parallel"))]
+        let account_assets = account_assets.iter().zip(proof_rngs);
+
+        let (proofs, states): (Vec<_>, Vec<_>) = account_assets
             .map(|((account, asset_id, counter, pk_t), mut rng)| {
                 AccountAssetRegistrationProof::new(
                     &mut rng,
@@ -472,53 +478,13 @@ impl<T: DartLimits> BatchedAccountAssetRegistrationProof<T> {
                     *pk_t,
                 )
             })
-            .collect::<Result<Vec<_>, Error>>()?;
+            .collect::<Result<Vec<_>, Error>>()?
+            .into_iter()
+            .unzip();
 
-        let mut proofs = BoundedVec::with_bounded_capacity(account_assets.len());
-        let mut states = Vec::with_capacity(account_assets.len());
-
-        for (proof, state) in proofs_and_states {
-            proofs
-                .try_push(proof)
-                .map_err(|_| Error::TooManyAccountAssetRegProofs)?;
-            states.push(state);
-        }
-
-        Ok((Self { proofs }, states))
-    }
-
-    /// Generate a new batched account asset registration proof.
-    #[cfg(not(feature = "parallel"))]
-    pub fn new<R: RngCore + CryptoRng>(
-        rng: &mut R,
-        account_assets: &[(
-            AccountKeys,
-            AssetId,
-            NullifierSkGenCounter,
-            Option<EncryptionPublicKey>,
-        )],
-        identity: &[u8],
-        tree_params: &CurveTreeParameters<AccountTreeConfig>,
-    ) -> Result<(Self, Vec<AccountAssetState>), Error> {
-        let mut proofs = BoundedVec::with_bounded_capacity(account_assets.len());
-        let mut states = Vec::with_capacity(account_assets.len());
-
-        for (account, asset_id, counter, pk_t) in account_assets {
-            let (proof, state) = AccountAssetRegistrationProof::new(
-                rng,
-                account,
-                *asset_id,
-                *counter,
-                identity,
-                tree_params,
-                *pk_t,
-            )?;
-            proofs
-                .try_push(proof)
-                .map_err(|_| Error::TooManyAccountAssetRegProofs)?;
-            states.push(state);
-        }
-
+        let proofs = proofs
+            .try_into()
+            .map_err(|_| Error::TooManyAccountAssetRegProofs)?;
         Ok((Self { proofs }, states))
     }
 

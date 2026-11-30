@@ -1465,7 +1465,7 @@ impl DartTestingDb {
             proof
         } else {
             // Decrypt leg
-            let _leg = encrypted_leg.decrypt(LegRole::mediator(0), &account_keys)?;
+            let _leg = encrypted_leg.decrypt_partial(LegRole::mediator(0), &account_keys)?;
 
             // Create mediator affirmation proof
             MediatorAffirmationProof::<()>::new(rng, &leg_ref, &med_enc, &account_keys, 0, accept)?
@@ -1879,7 +1879,7 @@ impl DartTestingDb {
 
         // Get settlement leg
         let (encrypted_leg, leg_ref) = self.get_encrypted_leg(settlement_id, leg_index)?;
-        let leg = encrypted_leg.decrypt(role, &account_keys)?;
+        let leg = encrypted_leg.decrypt_partial(role, &account_keys)?;
         let asset_id = leg.asset_id;
 
         // Get and update account asset state

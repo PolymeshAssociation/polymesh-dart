@@ -86,8 +86,6 @@ macro_rules! with_balance {
             odd_prover: Prover<'static, MerlinTranscript, VestaA>,
             nullifier: PallasA,
             updated_commitment: AccountStateCommitment,
-            old_state: AccountState,
-            new_state: AccountState,
             leg_ref: LegRef,
             root_block: BlockNumber,
             _marker: core::marker::PhantomData<C>,
@@ -104,7 +102,7 @@ macro_rules! with_balance {
         {
             pub fn init<R: RngCore + CryptoRng>(
                 rng: &mut R,
-                account_state: &AccountAssetState,
+                account_state: &mut AccountAssetState,
                 leg_ref: &LegRef,
                 leg_enc: &LegEncrypted,
                 amount: Balance,
@@ -123,116 +121,116 @@ macro_rules! with_balance {
 
             pub fn init_with_context<R: RngCore + CryptoRng>(
                 rng: &mut R,
-                account_state: &AccountAssetState,
+                account_state: &mut AccountAssetState,
                 leg_ref: &LegRef,
                 ctx: &[u8],
                 leg_enc: &LegEncrypted,
                 amount: Balance,
                 tree_lookup: &impl CurveTreeLookup<ACCOUNT_TREE_L, ACCOUNT_TREE_M, C>,
             ) -> Result<(Self, AffirmationDeviceRequest), Error> {
-                let state_change = account_state.$state_method(amount)?;
-                let old_state = account_state.current_state.clone();
-                let new_state = AccountState::try_from(state_change.new_state.clone())?;
-                let updated_commitment = state_change.commitment()?;
-                let leaf_path = state_change.get_path(tree_lookup)?;
+                account_state.rollback_pending_state_on_error(|account_state| {
+                    let state_change = account_state.$state_method(amount)?;
+                    let updated_commitment = state_change.commitment()?;
+                    let leaf_path = state_change.get_path(tree_lookup)?;
 
-                let root_block = tree_lookup.get_block_number()?;
-                let root = tree_lookup.root()?;
-                let root = root.root_node()?;
+                    let root_block = tree_lookup.get_block_number()?;
+                    let root = tree_lookup.root()?;
+                    let root = root.root_node()?;
 
-                let nonce = compose_ctx(ctx, &leg_ref.context());
-                let leg_enc_inner = leg_enc.decode()?;
-                let (leg_enc_core, eph_pk) = leg_enc_inner.$EphPkExtractor();
+                    let nonce = compose_ctx(ctx, &leg_ref.context());
+                    let leg_enc_inner = leg_enc.decode()?;
+                    let (leg_enc_core, eph_pk) = leg_enc_inner.$EphPkExtractor();
 
-                let k_amount = PallasScalar::rand(rng);
-                // k_asset_id is needed only when asset-id is hidden in the leg.
-                let k_asset_id = if leg_enc_core.is_asset_id_revealed() {
-                    None
-                } else {
-                    Some(PallasScalar::rand(rng))
-                };
-
-                let (protocol, mut even_prover, odd_prover, nullifier) =
-                    $BPProto::init::<_, C::DLogParams0, C::DLogParams1>(
-                        rng,
-                        (leg_enc_core.clone(), eph_pk.clone(), amount),
-                        &state_change.current_state,
-                        &state_change.new_state,
-                        state_change.new_commitment,
-                        leaf_path,
-                        &root,
-                        &nonce,
-                        C::parameters(),
-                        dart_gens().account_comm_key(),
-                        dart_gens().leg_asset_value_gen(),
-                        k_amount,
-                        k_asset_id,
-                    )?;
-
-                let challenge_h = even_prover
-                    .transcript()
-                    .challenge_scalar::<PallasScalar>(TXN_CHALLENGE_LABEL);
-                let challenge_h_bytes = serialize_challenge(&challenge_h)?;
-
-                let leg_prover_config =
-                    polymesh_dart_bp::account::common::leg_link::LegProverConfig {
-                        encryption: leg_enc_core,
-                        party_eph_pk: polymesh_dart_bp::leg::PartyEphemeralPublicKey::$EphPkVariant(
-                            eph_pk.clone(),
-                        ),
-                        amount,
-                        asset_id: state_change.current_state.asset_id,
-                        has_balance_changed: true,
-                        has_counter_decreased: $hcd,
+                    let k_amount = PallasScalar::rand(rng);
+                    // k_asset_id is needed only when asset-id is hidden in the leg.
+                    let k_asset_id = if leg_enc_core.is_asset_id_revealed() {
+                        None
+                    } else {
+                        Some(PallasScalar::rand(rng))
                     };
 
-                let device_request = AffirmationDeviceRequest {
-                    challenge_h_bytes,
-                    nonce: nonce.to_vec(),
-                    auth_rerandomization: WrappedCanonical::wrap(&protocol.auth_rerandomization())?,
-                    auth_rand_new_comm: WrappedCanonical::wrap(&protocol.auth_rand_new_comm())?,
-                    rerandomized_leaf: CompressedAffine::try_from(protocol.rerandomized_leaf())?,
-                    updated_account_commitment: updated_commitment.into(),
-                    new_acc_openings: state_change
-                        .new_state
-                        .openings()
-                        .iter()
-                        .map(WrappedCanonical::wrap)
-                        .collect::<Result<Vec<_>, _>>()?,
-                    nullifier: CompressedAffine::try_from(nullifier)?,
-                    k_amounts: vec![WrappedCanonical::wrap(&k_amount)?],
-                    k_asset_ids: match k_asset_id {
-                        Some(k) => vec![WrappedCanonical::wrap(&k)?],
-                        None => vec![],
-                    },
-                    leg_prover_configs: vec![LegProverConfig::wrap(&leg_prover_config)?],
-                    txn_type: DeviceTxnType::DeviceAffirmation { typ: $DevAffType },
-                };
+                    let (protocol, mut even_prover, odd_prover, nullifier) =
+                        $BPProto::init::<_, C::DLogParams0, C::DLogParams1>(
+                            rng,
+                            (leg_enc_core.clone(), eph_pk.clone(), amount),
+                            &state_change.current_state,
+                            &state_change.new_state,
+                            state_change.new_commitment,
+                            leaf_path,
+                            &root,
+                            &nonce,
+                            C::parameters(),
+                            dart_gens().account_comm_key(),
+                            dart_gens().leg_asset_value_gen(),
+                            k_amount,
+                            k_asset_id,
+                        )?;
 
-                Ok((
-                    Self {
-                        protocol,
-                        even_prover,
-                        odd_prover,
-                        nullifier,
-                        updated_commitment,
-                        old_state,
-                        new_state,
-                        leg_ref: leg_ref.clone(),
-                        root_block,
-                        _marker: core::marker::PhantomData,
-                    },
-                    device_request,
-                ))
+                    let challenge_h = even_prover
+                        .transcript()
+                        .challenge_scalar::<PallasScalar>(TXN_CHALLENGE_LABEL);
+                    let challenge_h_bytes = serialize_challenge(&challenge_h)?;
+
+                    let leg_prover_config =
+                        polymesh_dart_bp::account::common::leg_link::LegProverConfig {
+                            encryption: leg_enc_core,
+                            party_eph_pk:
+                                polymesh_dart_bp::leg::PartyEphemeralPublicKey::$EphPkVariant(
+                                    eph_pk.clone(),
+                                ),
+                            amount,
+                            asset_id: state_change.current_state.asset_id,
+                            has_balance_changed: true,
+                            has_counter_decreased: $hcd,
+                        };
+
+                    let device_request = AffirmationDeviceRequest {
+                        challenge_h_bytes,
+                        nonce: nonce.to_vec(),
+                        auth_rerandomization: WrappedCanonical::wrap(
+                            &protocol.auth_rerandomization(),
+                        )?,
+                        auth_rand_new_comm: WrappedCanonical::wrap(&protocol.auth_rand_new_comm())?,
+                        rerandomized_leaf: CompressedAffine::try_from(
+                            protocol.rerandomized_leaf(),
+                        )?,
+                        updated_account_commitment: updated_commitment.into(),
+                        new_acc_openings: state_change
+                            .new_state
+                            .openings()
+                            .iter()
+                            .map(WrappedCanonical::wrap)
+                            .collect::<Result<Vec<_>, _>>()?,
+                        nullifier: CompressedAffine::try_from(nullifier)?,
+                        k_amounts: vec![WrappedCanonical::wrap(&k_amount)?],
+                        k_asset_ids: match k_asset_id {
+                            Some(k) => vec![WrappedCanonical::wrap(&k)?],
+                            None => vec![],
+                        },
+                        leg_prover_configs: vec![LegProverConfig::wrap(&leg_prover_config)?],
+                        txn_type: DeviceTxnType::DeviceAffirmation { typ: $DevAffType },
+                    };
+
+                    Ok((
+                        Self {
+                            protocol,
+                            even_prover,
+                            odd_prover,
+                            nullifier,
+                            updated_commitment,
+                            leg_ref: leg_ref.clone(),
+                            root_block,
+                            _marker: core::marker::PhantomData,
+                        },
+                        device_request,
+                    ))
+                })
             }
 
-            /// Completes the proof, then sets the pending state of `account_state`, the state passed to
-            /// `init`.
             pub fn finish<R: RngCore + CryptoRng, T: DartLimits>(
                 mut self,
                 rng: &mut R,
                 device_response: &AffirmationDeviceResponse,
-                account_state: &mut AccountAssetState,
             ) -> Result<$SplitProof<T, C>, Error> {
                 let auth_proof = device_response.0.decode()?;
 
@@ -253,15 +251,13 @@ macro_rules! with_balance {
 
                 let bp_proof = $BPProof::assemble(host_data, balance_proof, auth_proof);
 
-                let proof = $SplitProof {
+                Ok($SplitProof {
                     leg_ref: self.leg_ref,
                     root_block: self.root_block,
                     updated_account_state_commitment: self.updated_commitment,
                     nullifier: AccountStateNullifier::from_affine(self.nullifier)?,
                     inner: BoundedCanonical::wrap(&bp_proof)?,
-                };
-                account_state.set_pending_state(&self.old_state, self.new_state)?;
-                Ok(proof)
+                })
             }
         }
 
@@ -325,28 +321,30 @@ macro_rules! with_balance {
                 account_asset: &mut AccountAssetState,
                 tree_lookup: impl CurveTreeLookup<ACCOUNT_TREE_L, ACCOUNT_TREE_M, C>,
             ) -> Result<Self, Error> {
-                let gens = $crate::bp::device::DeviceGenerators::from_host_given_pc_gens(
-                    tree_lookup.params().even_parameters.pc_gens(),
-                );
+                account_asset.rollback_pending_state_on_error(|account_asset| {
+                    let gens = $crate::bp::device::DeviceGenerators::from_host_given_pc_gens(
+                        tree_lookup.params().even_parameters.pc_gens(),
+                    );
 
-                let (protocol, device_request) = $HostProto::init_with_context(
-                    rng,
-                    account_asset,
-                    leg_ref,
-                    ctx,
-                    leg_enc,
-                    amount,
-                    &tree_lookup,
-                )?;
+                    let (protocol, device_request) = $HostProto::init_with_context(
+                        rng,
+                        account_asset,
+                        leg_ref,
+                        ctx,
+                        leg_enc,
+                        amount,
+                        &tree_lookup,
+                    )?;
 
-                let device_response = $crate::bp::auth_proofs::create_affirmation_auth_proof(
-                    rng,
-                    &keys.into(),
-                    &device_request,
-                    &gens,
-                )?;
+                    let device_response = $crate::bp::auth_proofs::create_affirmation_auth_proof(
+                        rng,
+                        &keys.into(),
+                        &device_request,
+                        &gens,
+                    )?;
 
-                protocol.finish(rng, &device_response, account_asset)
+                    protocol.finish(rng, &device_response)
+                })
             }
 
             pub fn verify<R: RngCore + CryptoRng>(
@@ -547,8 +545,6 @@ macro_rules! no_balance {
             odd_prover: Prover<'static, MerlinTranscript, VestaA>,
             nullifier: PallasA,
             updated_commitment: AccountStateCommitment,
-            old_state: AccountState,
-            new_state: AccountState,
             leg_ref: LegRef,
             root_block: BlockNumber,
             _marker: core::marker::PhantomData<C>,
@@ -565,7 +561,7 @@ macro_rules! no_balance {
         {
             pub fn init<R: RngCore + CryptoRng>(
                 rng: &mut R,
-                account_state: &AccountAssetState,
+                account_state: &mut AccountAssetState,
                 leg_ref: &LegRef,
                 leg_enc: &LegEncrypted,
                 amount: Balance,
@@ -584,116 +580,116 @@ macro_rules! no_balance {
 
             pub fn init_with_context<R: RngCore + CryptoRng>(
                 rng: &mut R,
-                account_state: &AccountAssetState,
+                account_state: &mut AccountAssetState,
                 leg_ref: &LegRef,
                 ctx: &[u8],
                 leg_enc: &LegEncrypted,
                 amount: Balance,
                 tree_lookup: &impl CurveTreeLookup<ACCOUNT_TREE_L, ACCOUNT_TREE_M, C>,
             ) -> Result<(Self, AffirmationDeviceRequest), Error> {
-                let state_change = account_state.$state_method()?;
-                let old_state = account_state.current_state.clone();
-                let new_state = AccountState::try_from(state_change.new_state.clone())?;
-                let updated_commitment = state_change.commitment()?;
-                let leaf_path = state_change.get_path(tree_lookup)?;
+                account_state.rollback_pending_state_on_error(|account_state| {
+                    let state_change = account_state.$state_method()?;
+                    let updated_commitment = state_change.commitment()?;
+                    let leaf_path = state_change.get_path(tree_lookup)?;
 
-                let root_block = tree_lookup.get_block_number()?;
-                let root = tree_lookup.root()?;
-                let root = root.root_node()?;
+                    let root_block = tree_lookup.get_block_number()?;
+                    let root = tree_lookup.root()?;
+                    let root = root.root_node()?;
 
-                let nonce = compose_ctx(ctx, &leg_ref.context());
-                let leg_enc_inner = leg_enc.decode()?;
-                let (leg_enc_core, eph_pk) = leg_enc_inner.$EphPkExtractor();
+                    let nonce = compose_ctx(ctx, &leg_ref.context());
+                    let leg_enc_inner = leg_enc.decode()?;
+                    let (leg_enc_core, eph_pk) = leg_enc_inner.$EphPkExtractor();
 
-                let is_asset_id_revealed = leg_enc_core.is_asset_id_revealed();
-                // k_asset_id is needed only when asset-id is hidden in the leg.
-                let k_asset_id = if is_asset_id_revealed {
-                    None
-                } else {
-                    Some(PallasScalar::rand(rng))
-                };
-
-                let (protocol, mut even_prover, odd_prover, nullifier) =
-                    $BPProto::init::<_, C::DLogParams0, C::DLogParams1>(
-                        rng,
-                        (leg_enc_core.clone(), eph_pk.clone(), amount),
-                        &state_change.current_state,
-                        &state_change.new_state,
-                        state_change.new_commitment,
-                        leaf_path,
-                        &root,
-                        &nonce,
-                        C::parameters(),
-                        dart_gens().account_comm_key(),
-                        dart_gens().leg_asset_value_gen(),
-                        k_asset_id,
-                    )?;
-
-                let challenge_h = even_prover
-                    .transcript()
-                    .challenge_scalar::<PallasScalar>(TXN_CHALLENGE_LABEL);
-                let challenge_h_bytes = serialize_challenge(&challenge_h)?;
-
-                let leg_prover_config =
-                    polymesh_dart_bp::account::common::leg_link::LegProverConfig {
-                        encryption: leg_enc_core,
-                        party_eph_pk: polymesh_dart_bp::leg::PartyEphemeralPublicKey::$EphPkVariant(
-                            eph_pk.clone(),
-                        ),
-                        amount,
-                        asset_id: state_change.current_state.asset_id,
-                        has_balance_changed: false,
-                        has_counter_decreased: $hcd,
+                    let is_asset_id_revealed = leg_enc_core.is_asset_id_revealed();
+                    // k_asset_id is needed only when asset-id is hidden in the leg.
+                    let k_asset_id = if is_asset_id_revealed {
+                        None
+                    } else {
+                        Some(PallasScalar::rand(rng))
                     };
 
-                let device_request = AffirmationDeviceRequest {
-                    challenge_h_bytes,
-                    nonce: nonce.to_vec(),
-                    auth_rerandomization: WrappedCanonical::wrap(&protocol.auth_rerandomization())?,
-                    auth_rand_new_comm: WrappedCanonical::wrap(&protocol.auth_rand_new_comm())?,
-                    rerandomized_leaf: CompressedAffine::try_from(protocol.rerandomized_leaf())?,
-                    updated_account_commitment: updated_commitment.into(),
-                    new_acc_openings: state_change
-                        .new_state
-                        .openings()
-                        .iter()
-                        .map(WrappedCanonical::wrap)
-                        .collect::<Result<Vec<_>, _>>()?,
-                    nullifier: CompressedAffine::try_from(nullifier)?,
-                    // No balance change: no ct_amount relation, so no k_amount is needed.
-                    k_amounts: vec![],
-                    k_asset_ids: match k_asset_id {
-                        Some(k) => vec![WrappedCanonical::wrap(&k)?],
-                        None => vec![],
-                    },
-                    leg_prover_configs: vec![LegProverConfig::wrap(&leg_prover_config)?],
-                    txn_type: DeviceTxnType::DeviceAffirmation { typ: $DevAffType },
-                };
+                    let (protocol, mut even_prover, odd_prover, nullifier) =
+                        $BPProto::init::<_, C::DLogParams0, C::DLogParams1>(
+                            rng,
+                            (leg_enc_core.clone(), eph_pk.clone(), amount),
+                            &state_change.current_state,
+                            &state_change.new_state,
+                            state_change.new_commitment,
+                            leaf_path,
+                            &root,
+                            &nonce,
+                            C::parameters(),
+                            dart_gens().account_comm_key(),
+                            dart_gens().leg_asset_value_gen(),
+                            k_asset_id,
+                        )?;
 
-                Ok((
-                    Self {
-                        protocol,
-                        even_prover,
-                        odd_prover,
-                        nullifier,
-                        updated_commitment,
-                        old_state,
-                        new_state,
-                        leg_ref: leg_ref.clone(),
-                        root_block,
-                        _marker: core::marker::PhantomData,
-                    },
-                    device_request,
-                ))
+                    let challenge_h = even_prover
+                        .transcript()
+                        .challenge_scalar::<PallasScalar>(TXN_CHALLENGE_LABEL);
+                    let challenge_h_bytes = serialize_challenge(&challenge_h)?;
+
+                    let leg_prover_config =
+                        polymesh_dart_bp::account::common::leg_link::LegProverConfig {
+                            encryption: leg_enc_core,
+                            party_eph_pk:
+                                polymesh_dart_bp::leg::PartyEphemeralPublicKey::$EphPkVariant(
+                                    eph_pk.clone(),
+                                ),
+                            amount,
+                            asset_id: state_change.current_state.asset_id,
+                            has_balance_changed: false,
+                            has_counter_decreased: $hcd,
+                        };
+
+                    let device_request = AffirmationDeviceRequest {
+                        challenge_h_bytes,
+                        nonce: nonce.to_vec(),
+                        auth_rerandomization: WrappedCanonical::wrap(
+                            &protocol.auth_rerandomization(),
+                        )?,
+                        auth_rand_new_comm: WrappedCanonical::wrap(&protocol.auth_rand_new_comm())?,
+                        rerandomized_leaf: CompressedAffine::try_from(
+                            protocol.rerandomized_leaf(),
+                        )?,
+                        updated_account_commitment: updated_commitment.into(),
+                        new_acc_openings: state_change
+                            .new_state
+                            .openings()
+                            .iter()
+                            .map(WrappedCanonical::wrap)
+                            .collect::<Result<Vec<_>, _>>()?,
+                        nullifier: CompressedAffine::try_from(nullifier)?,
+                        // No balance change: no ct_amount relation, so no k_amount is needed.
+                        k_amounts: vec![],
+                        k_asset_ids: match k_asset_id {
+                            Some(k) => vec![WrappedCanonical::wrap(&k)?],
+                            None => vec![],
+                        },
+                        leg_prover_configs: vec![LegProverConfig::wrap(&leg_prover_config)?],
+                        txn_type: DeviceTxnType::DeviceAffirmation { typ: $DevAffType },
+                    };
+
+                    Ok((
+                        Self {
+                            protocol,
+                            even_prover,
+                            odd_prover,
+                            nullifier,
+                            updated_commitment,
+                            leg_ref: leg_ref.clone(),
+                            root_block,
+                            _marker: core::marker::PhantomData,
+                        },
+                        device_request,
+                    ))
+                })
             }
 
-            /// Completes the proof, then sets the pending state of `account_state`, the state passed to
-            /// `init`.
             pub fn finish<R: RngCore + CryptoRng, T: DartLimits>(
                 mut self,
                 rng: &mut R,
                 device_response: &AffirmationDeviceResponse,
-                account_state: &mut AccountAssetState,
             ) -> Result<$SplitProof<T, C>, Error> {
                 let auth_proof = device_response.0.decode()?;
 
@@ -714,15 +710,13 @@ macro_rules! no_balance {
 
                 let bp_proof = $BPProof::assemble(host_data, auth_proof);
 
-                let proof = $SplitProof {
+                Ok($SplitProof {
                     leg_ref: self.leg_ref,
                     root_block: self.root_block,
                     updated_account_state_commitment: self.updated_commitment,
                     nullifier: AccountStateNullifier::from_affine(self.nullifier)?,
                     inner: BoundedCanonical::wrap(&bp_proof)?,
-                };
-                account_state.set_pending_state(&self.old_state, self.new_state)?;
-                Ok(proof)
+                })
             }
         }
 
@@ -786,28 +780,30 @@ macro_rules! no_balance {
                 account_asset: &mut AccountAssetState,
                 tree_lookup: impl CurveTreeLookup<ACCOUNT_TREE_L, ACCOUNT_TREE_M, C>,
             ) -> Result<Self, Error> {
-                let gens = $crate::bp::device::DeviceGenerators::from_host_given_pc_gens(
-                    tree_lookup.params().even_parameters.pc_gens(),
-                );
+                account_asset.rollback_pending_state_on_error(|account_asset| {
+                    let gens = $crate::bp::device::DeviceGenerators::from_host_given_pc_gens(
+                        tree_lookup.params().even_parameters.pc_gens(),
+                    );
 
-                let (protocol, device_request) = $HostProto::init_with_context(
-                    rng,
-                    account_asset,
-                    leg_ref,
-                    ctx,
-                    leg_enc,
-                    amount,
-                    &tree_lookup,
-                )?;
+                    let (protocol, device_request) = $HostProto::init_with_context(
+                        rng,
+                        account_asset,
+                        leg_ref,
+                        ctx,
+                        leg_enc,
+                        amount,
+                        &tree_lookup,
+                    )?;
 
-                let device_response = $crate::bp::auth_proofs::create_affirmation_auth_proof(
-                    rng,
-                    &keys.into(),
-                    &device_request,
-                    &gens,
-                )?;
+                    let device_response = $crate::bp::auth_proofs::create_affirmation_auth_proof(
+                        rng,
+                        &keys.into(),
+                        &device_request,
+                        &gens,
+                    )?;
 
-                protocol.finish(rng, &device_response, account_asset)
+                    protocol.finish(rng, &device_response)
+                })
             }
 
             pub fn verify<R: RngCore + CryptoRng>(

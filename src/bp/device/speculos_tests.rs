@@ -207,13 +207,18 @@ fn speculos_fee_register_topup_pay() {
 
     // Topup
     let (protocol, request) = FeeTopupHostProtocol::<FeeAccountTreeConfig>::init(
-        &mut rng, &pk, &fee_state, 500, IDENTITY, &fee_tree,
+        &mut rng,
+        &pk,
+        &mut fee_state,
+        500,
+        IDENTITY,
+        &fee_tree,
     )
     .unwrap();
     let data = dev.send(&full_apdu(INS_FEE_TOPUP, &apdu_data(&request.encode())));
     let response = FeeAccountTopupDeviceResponse::decode(&mut &payload(&data)[..]).unwrap();
     let topup_proof = protocol
-        .finish::<_, ()>(&mut rng, &response, tree_params, &mut fee_state)
+        .finish::<_, ()>(&mut rng, &response, tree_params)
         .unwrap();
     let root = fee_tree.root().unwrap().root_node().unwrap();
     topup_proof.verify(&mut rng, IDENTITY, &root).unwrap();
@@ -230,14 +235,18 @@ fn speculos_fee_register_topup_pay() {
 
     // Payment, chunked both ways.
     let (protocol, request) = FeePaymentHostProtocol::<FeeAccountTreeConfig>::init(
-        &mut rng, &fee_state, 100, IDENTITY, &fee_tree,
+        &mut rng,
+        &mut fee_state,
+        100,
+        IDENTITY,
+        &fee_tree,
     )
     .unwrap();
     let bytes = chunked_exchange(&mut dev, chunked_apdus(INS_FEE_PAYMENT, &request.encode()));
     let response = FeeAccountPaymentDeviceResponse::decode(&mut &bytes[..]).unwrap();
     let root_block = fee_tree.get_block_number().unwrap();
     let payment_proof = protocol
-        .finish::<_, ()>(&mut rng, &response, root_block, tree_params, &mut fee_state)
+        .finish::<_, ()>(&mut rng, &response, root_block, tree_params)
         .unwrap();
     payment_proof
         .verify(&mut rng, IDENTITY, fee_tree.root().unwrap())
@@ -341,7 +350,7 @@ fn speculos_mint() {
     let (protocol, request) = MintHostProtocol::<AccountTreeConfig>::init(
         &mut rng,
         &pk,
-        &account_state,
+        &mut account_state,
         1000,
         IDENTITY,
         &account_tree,
@@ -358,7 +367,6 @@ fn speculos_mint() {
             &response,
             root_block,
             AccountTreeConfig::parameters(),
-            &mut account_state,
         )
         .unwrap();
     proof
@@ -388,7 +396,7 @@ fn speculos_sender_affirmation() {
 
     let (protocol, request) = SenderAffirmationHostProtocol::<AccountTreeConfig>::init(
         &mut rng,
-        &sender_state,
+        &mut sender_state,
         &leg_ref,
         &leg_enc,
         300,
@@ -397,9 +405,7 @@ fn speculos_sender_affirmation() {
     .unwrap();
 
     let response = affirm_exchange(&mut dev, &request);
-    let proof = protocol
-        .finish::<_, ()>(&mut rng, &response, &mut sender_state)
-        .unwrap();
+    let proof = protocol.finish::<_, ()>(&mut rng, &response).unwrap();
     proof
         .verify(&leg_enc, &account_tree.root().unwrap(), &mut rng)
         .unwrap();
@@ -426,7 +432,7 @@ fn speculos_receiver_affirmation() {
 
     let (protocol, request) = ReceiverAffirmationHostProtocol::<AccountTreeConfig>::init(
         &mut rng,
-        &receiver_state,
+        &mut receiver_state,
         &leg_ref,
         &leg_enc,
         300,
@@ -435,9 +441,7 @@ fn speculos_receiver_affirmation() {
     .unwrap();
 
     let response = affirm_exchange(&mut dev, &request);
-    let proof = protocol
-        .finish::<_, ()>(&mut rng, &response, &mut receiver_state)
-        .unwrap();
+    let proof = protocol.finish::<_, ()>(&mut rng, &response).unwrap();
     proof
         .verify(&leg_enc, &account_tree.root().unwrap(), &mut rng)
         .unwrap();
@@ -465,7 +469,7 @@ fn speculos_receiver_claim() {
 
     let (protocol, request) = ReceiverClaimHostProtocol::<AccountTreeConfig>::init(
         &mut rng,
-        &receiver_state,
+        &mut receiver_state,
         &leg_ref,
         &leg_enc,
         300,
@@ -474,9 +478,7 @@ fn speculos_receiver_claim() {
     .unwrap();
 
     let response = affirm_exchange(&mut dev, &request);
-    let proof = protocol
-        .finish::<_, ()>(&mut rng, &response, &mut receiver_state)
-        .unwrap();
+    let proof = protocol.finish::<_, ()>(&mut rng, &response).unwrap();
     proof
         .verify(&leg_enc, &account_tree.root().unwrap(), &mut rng)
         .unwrap();
@@ -504,7 +506,7 @@ fn speculos_sender_counter_update() {
 
     let (protocol, request) = SenderCounterUpdateHostProtocol::<AccountTreeConfig>::init(
         &mut rng,
-        &sender_state,
+        &mut sender_state,
         &leg_ref,
         &leg_enc,
         0,
@@ -513,9 +515,7 @@ fn speculos_sender_counter_update() {
     .unwrap();
 
     let response = affirm_exchange(&mut dev, &request);
-    let proof = protocol
-        .finish::<_, ()>(&mut rng, &response, &mut sender_state)
-        .unwrap();
+    let proof = protocol.finish::<_, ()>(&mut rng, &response).unwrap();
     proof
         .verify(&leg_enc, &account_tree.root().unwrap(), &mut rng)
         .unwrap();
