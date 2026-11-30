@@ -8,6 +8,7 @@ use bounded_collections::BoundedVec;
 use crate::curve_tree::*;
 use crate::*;
 use polymesh_dart_common::LegId;
+use rand_core::{CryptoRng, RngCore};
 
 /// Represents the affirmation proofs for each leg in a settlement.
 /// This includes the sender, and receiver affirmation proofs.
@@ -84,6 +85,106 @@ impl<
             receiver_count: leg_count as u64,
             mediator_count,
         }
+    }
+
+    /// Verifies the settlement proof and every leg affirmation with `ctx`. Checks the leg
+    /// references and that no mediator affirms a leg twice, verifies the settlement proof against
+    /// `asset_tree`, then each leg's mediator affirmations and the sender and receiver affirmations
+    /// against `account_tree`.
+    #[cfg(feature = "parallel")]
+    pub fn verify_with_context<R: RngCore + CryptoRng + Send + Sync + Clone>(
+        &self,
+        ctx: &[u8],
+        asset_tree: impl ValidateCurveTreeRoot<ASSET_TREE_L, ASSET_TREE_M, C>,
+        account_tree: impl ValidateCurveTreeRoot<ACCOUNT_TREE_L, ACCOUNT_TREE_M, A>,
+        asset_lookup: &AssetKeysLookup,
+        rng: &mut R,
+    ) -> Result<(), Error> {
+        self.check_leg_affirmations(asset_lookup)?;
+        self.settlement
+            .batched_verify_with_context(ctx, asset_tree, asset_lookup, rng)?;
+        self.verify_leg_affirmations(ctx, account_tree, asset_lookup, rng)
+    }
+
+    /// Verifies the settlement proof and every leg affirmation with `ctx`. Checks the leg
+    /// references and that no mediator affirms a leg twice, verifies the settlement proof against
+    /// `asset_tree`, then each leg's mediator affirmations and the sender and receiver affirmations
+    /// against `account_tree`.
+    #[cfg(not(feature = "parallel"))]
+    pub fn verify_with_context<R: RngCore + CryptoRng>(
+        &self,
+        ctx: &[u8],
+        asset_tree: impl ValidateCurveTreeRoot<ASSET_TREE_L, ASSET_TREE_M, C>,
+        account_tree: impl ValidateCurveTreeRoot<ACCOUNT_TREE_L, ACCOUNT_TREE_M, A>,
+        asset_lookup: &AssetKeysLookup,
+        rng: &mut R,
+    ) -> Result<(), Error> {
+        self.check_leg_affirmations(asset_lookup)?;
+        self.settlement
+            .batched_verify_with_context(ctx, asset_tree, asset_lookup, rng)?;
+        self.verify_leg_affirmations(ctx, account_tree, asset_lookup, rng)
+    }
+
+    /// Checks that each leg affirmation references its leg of this settlement, that each leg has
+    /// one mediator affirmation per mediator and all accept, and that no mediator key index repeats
+    /// within a leg.
+    fn check_leg_affirmations(&self, asset_lookup: &AssetKeysLookup) -> Result<(), Error> {
+        if !self.check_leg_references(asset_lookup) {
+            return Err(Error::InvalidLegReferences);
+        }
+        for (leg_id, leg_aff) in self.leg_affirmations.iter().enumerate() {
+            for (idx, mediator) in leg_aff.mediators.iter().enumerate() {
+                if leg_aff.mediators[..idx]
+                    .iter()
+                    .any(|m| m.key_index == mediator.key_index)
+                {
+                    return Err(Error::DuplicateMediatorAffirmation {
+                        leg_id: leg_id as LegId,
+                        mediator: mediator.key_index,
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Verifies each leg's mediator affirmations, then its sender and receiver affirmations against
+    /// `account_tree`, all with `ctx`. A mediator affirmation on a leg with a revealed asset-id is
+    /// verified against the key at its `key_index` in the asset's mediators from `asset_lookup`,
+    /// otherwise against the leg's mediator encryption at that index.
+    fn verify_leg_affirmations<R: RngCore + CryptoRng>(
+        &self,
+        ctx: &[u8],
+        account_tree: impl ValidateCurveTreeRoot<ACCOUNT_TREE_L, ACCOUNT_TREE_M, A>,
+        asset_lookup: &AssetKeysLookup,
+        rng: &mut R,
+    ) -> Result<(), Error> {
+        for (leg_aff, leg) in self.leg_affirmations.iter().zip(&self.settlement.legs) {
+            let leg_enc = leg.leg_enc();
+            let revealed_mediator_keys: Option<Vec<&AccountPublicKey>> = leg
+                .revealed_asset_id()
+                .and_then(|asset_id| asset_lookup.assets.get(&asset_id))
+                .map(|keys| keys.mediators.iter().collect());
+            for mediator in &leg_aff.mediators {
+                if mediator.is_asset_id_revealed() {
+                    let mediator_key = revealed_mediator_keys
+                        .as_ref()
+                        .and_then(|keys| keys.get(mediator.key_index as usize).copied())
+                        .ok_or(Error::MediatorNotFound(mediator.key_index))?;
+                    mediator.verify_revealed_with_context(ctx, mediator_key)?;
+                } else {
+                    let med_enc = leg_enc.mediator_encryption(mediator.key_index)?;
+                    mediator.verify_with_context(ctx, &med_enc)?;
+                }
+            }
+            leg_aff
+                .sender
+                .verify_with_context(ctx, leg_enc, &account_tree, rng)?;
+            leg_aff
+                .receiver
+                .verify_with_context(ctx, leg_enc, &account_tree, rng)?;
+        }
+        Ok(())
     }
 
     /// Check that all leg affirmations have correct references and all mediators have accepted.

@@ -2154,6 +2154,24 @@ impl DartChainState {
         Ok(settlement_ref)
     }
 
+    /// Verify an instant settlement proof against the current trees with `ctx`.
+    pub fn verify_instant_settlement(
+        &self,
+        proof: &InstantSettlementProof<()>,
+        ctx: &[u8],
+    ) -> Result<()> {
+        let mut rng = new_rng();
+        proof
+            .verify_with_context(
+                ctx,
+                &self.asset_tree,
+                &self.account_tree,
+                self.get_asset_lookup(),
+                &mut rng,
+            )
+            .context("Invalid instant settlement proof")
+    }
+
     /// Create, affirm and execute an instant settlement.
     ///
     /// Instant settlements must be fully affirmed in the same transaction as they are created, so this function verifies the settlement proof and all leg affirmations, then directly creates the settlement in a finalized state.
@@ -2181,18 +2199,8 @@ impl DartChainState {
         let mut rng = new_rng();
         let asset_lookup = self.get_asset_lookup();
 
-        // Ensure leg affirmation references are valid.
-        if !proof.check_leg_references(asset_lookup) {
-            return Err(anyhow!(
-                "Invalid leg references in instant settlement proof"
-            ));
-        }
-
-        // verify the settlement proof.
-        proof
-            .settlement
-            .verify(&self.asset_tree, asset_lookup, &mut rng)
-            .context("Invalid settlement proof")?;
+        // Verify the settlement proof and all leg affirmations.
+        self.verify_instant_settlement(&proof, &[])?;
 
         // Create the settlement.
         let mut settlement = DartSettlement::from_proof(proof.settlement, asset_lookup)?;

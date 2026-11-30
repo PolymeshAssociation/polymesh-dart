@@ -1669,15 +1669,18 @@ impl LegEncrypted {
     /// and falling back on its error: a wrong-role attempt on a leg with a revealed asset-id runs
     /// the discrete-log solver over the whole balance range on a garbage point.
     ///
-    /// Auditors and mediators should use `try_decrypt_with_key` instead.
-    pub fn try_decrypt(&self, keys: &AccountKeys) -> Option<(Leg, LegRole)> {
-        let leg_enc = &self.decode().ok()?;
-        let pk_enc = keys.enc.public.get_affine().ok()?;
-        let role = match leg_enc.identify_role(&keys.enc.secret.0.0, pk_enc).ok()?? {
-            bp_leg::Role::Sender => LegRole::sender(),
-            bp_leg::Role::Receiver => LegRole::receiver(),
+    /// Auditors and mediators should use `try_decrypt_with_key` instead. Returns `None` when `keys`
+    /// is neither the sender nor the receiver. Errors when the leg or `keys` cannot be decoded, or
+    /// when the leg fails to decrypt for the identified role.
+    pub fn try_decrypt(&self, keys: &AccountKeys) -> Result<Option<(Leg, LegRole)>, Error> {
+        let leg_enc = &self.decode()?;
+        let pk_enc = keys.enc.public.get_affine()?;
+        let role = match leg_enc.identify_role(&keys.enc.secret.0.0, pk_enc)? {
+            Some(bp_leg::Role::Sender) => LegRole::sender(),
+            Some(bp_leg::Role::Receiver) => LegRole::receiver(),
+            None => return Ok(None),
         };
-        Some((Self::decrypt_decoded(leg_enc, role, keys).ok()?, role))
+        Ok(Some((Self::decrypt_decoded(leg_enc, role, keys)?, role)))
     }
 
     /// Check if the given key corresponds to a party in this leg.

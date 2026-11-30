@@ -1,5 +1,6 @@
 //! Leg scanning and auditor/mediator decryption at the wrapper boundary.
 
+use codec::{Decode, Encode};
 use polymesh_dart::*;
 use polymesh_dart_bp::leg::{LegEncConfig, PartyVisibility};
 use rand::{CryptoRng, RngCore};
@@ -121,7 +122,7 @@ fn try_decrypt_does_not_decrypt_amount_on_foreign_legs() {
 
     let found = legs
         .iter()
-        .filter_map(|leg| leg.try_decrypt(&a_keys))
+        .filter_map(|leg| leg.try_decrypt(&a_keys).unwrap())
         .count();
 
     assert_eq!(found, n / 2);
@@ -155,7 +156,7 @@ fn is_party_identifies_sender_and_receiver() {
         ] {
             let role = leg.is_party(&keys.enc, true, None, no_auditor).unwrap();
             assert_eq!(role, expected);
-            assert_eq!(role, leg.try_decrypt(keys).map(|(_, role)| role));
+            assert_eq!(role, leg.try_decrypt(keys).unwrap().map(|(_, role)| role));
         }
     }
 }
@@ -274,5 +275,28 @@ fn decrypt_error_types() {
     assert!(matches!(
         decrypt(&le, &le.outsider, Some(0), false, bound),
         Err(Error::NotAPartyOrAmountExceedsBound(max)) if Some(max) == bound
+    ));
+
+    // Sender/receiver decryption.
+    assert!(le.leg_enc.try_decrypt(&le.outsider).unwrap().is_none());
+    let malformed = <LegEncrypted as Decode>::decode(&mut &vec![1u8, 2, 3].encode()[..]).unwrap();
+    assert!(malformed.try_decrypt(&le.auditor).is_err());
+    let mut rng = rand::thread_rng();
+    let sender = AccountKeys::rand(&mut rng).unwrap();
+    let receiver = AccountKeys::rand(&mut rng).unwrap();
+    let hidden_parties = encrypt_leg(
+        &mut rng,
+        sender.public_keys().enc,
+        receiver.public_keys().enc,
+        ASSET_ID,
+        AMOUNT,
+        PartyVisibility::NoVisibility,
+        false,
+        vec![],
+        vec![],
+    );
+    assert!(matches!(
+        hidden_parties.try_decrypt(&sender),
+        Err(Error::LegDecryptionError(_))
     ));
 }

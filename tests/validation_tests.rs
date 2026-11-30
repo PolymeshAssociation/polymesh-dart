@@ -7,8 +7,8 @@ mod common;
 use common::*;
 
 struct SettlementSetup {
+    chain: DartChainState,
     account_tree: DartProverAccountTree,
-    asset_lookup: AssetKeysLookup,
     issuer_acct: DartUserAccount,
     investor_acct: DartUserAccount,
     mediator_accts: Option<Vec<DartUserAccount>>,
@@ -96,11 +96,9 @@ fn setup_settlement(num_mediators: usize) -> Result<SettlementSetup> {
     let leg_ref = LegRef::new(settlement_ref, 0);
     let leg_enc = settlement.legs[0].leg_enc().clone();
 
-    let asset_lookup = chain.get_asset_lookup().clone();
-
     Ok(SettlementSetup {
+        chain,
         account_tree,
-        asset_lookup,
         issuer_acct,
         investor_acct,
         mediator_accts: (!mediator_accts.is_empty()).then_some(mediator_accts),
@@ -134,16 +132,16 @@ fn build_instant_proof(
     )?;
     let mut builder = InstantSettlementProofBuilder::new(s.settlement.clone());
     builder.add_leg(sender, receiver)?;
-    for (idx, acct) in s.mediator_accts.iter().flatten().enumerate() {
-        let med_enc = s.leg_enc.mediator_encryption(idx as MediatorId)?;
-        let proof = MediatorAffirmationProof::new(
-            rng,
-            &s.leg_ref,
-            &med_enc,
-            &acct.keys(),
-            idx as MediatorId,
-            true,
-        )?;
+    for acct in s.mediator_accts.iter().flatten() {
+        let keys = acct.keys();
+        let (mediator_index, _) = s
+            .leg_enc
+            .find_mediator(&keys.enc, &keys.acct.public)?
+            .expect("Account is a mediator of the leg");
+        let mediator_id = mediator_index as MediatorId;
+        let med_enc = s.leg_enc.mediator_encryption(mediator_id)?;
+        let proof =
+            MediatorAffirmationProof::new(rng, &s.leg_ref, &med_enc, &keys, mediator_id, true)?;
         builder.add_mediator_affirmation(s.leg_ref.leg_id(), proof)?;
     }
     Ok(builder.build()?)
@@ -240,13 +238,55 @@ fn test_leg_wrapper_count_leg_affirmations() -> Result<()> {
 }
 
 #[test]
+fn test_instant_settlement_verify() -> Result<()> {
+    let mut rng = rand::thread_rng();
+    let s = setup_settlement(2)?;
+    let proof = build_instant_proof(&mut rng, &s)?;
+    s.chain.verify_instant_settlement(&proof, &[])?;
+    assert!(s.chain.verify_instant_settlement(&proof, b"other").is_err());
+
+    let mut duplicate = proof.clone();
+    duplicate.leg_affirmations[0].mediators[1] = duplicate.leg_affirmations[0].mediators[0].clone();
+    let duplicated = duplicate.leg_affirmations[0].mediators[0].key_index;
+    let err = s
+        .chain
+        .verify_instant_settlement(&duplicate, &[])
+        .unwrap_err();
+    assert!(matches!(
+        err.downcast_ref::<Error>(),
+        Some(Error::DuplicateMediatorAffirmation {
+            leg_id: 0,
+            mediator
+        }) if *mediator == duplicated
+    ));
+
+    let mut rejected = proof.clone();
+    rejected.leg_affirmations[0].mediators[0].accept = false;
+    let err = s
+        .chain
+        .verify_instant_settlement(&rejected, &[])
+        .unwrap_err();
+    assert!(matches!(
+        err.downcast_ref::<Error>(),
+        Some(Error::InvalidLegReferences)
+    ));
+
+    let mut swapped = proof.clone();
+    let mut mediators = swapped.leg_affirmations[0].mediators.to_vec();
+    mediators.swap(0, 1);
+    swapped.leg_affirmations[0].mediators = mediators.try_into().expect("Same mediator count");
+    s.chain.verify_instant_settlement(&swapped, &[])?;
+    Ok(())
+}
+
+#[test]
 fn test_leg_wrapper_check_leg_references() -> Result<()> {
     // Check `check_leg_references` for instant and batched wrappers, including every false branch.
     let mut rng = rand::thread_rng();
 
     let s = setup_settlement(0)?;
     let instant_proof = build_instant_proof(&mut rng, &s)?;
-    assert!(instant_proof.check_leg_references(&s.asset_lookup));
+    assert!(instant_proof.check_leg_references(s.chain.get_asset_lookup()));
 
     let s = setup_settlement(0)?;
     let mut instant_proof = build_instant_proof(&mut rng, &s)?;
@@ -255,28 +295,28 @@ fn test_leg_wrapper_check_leg_references() -> Result<()> {
         .leg_affirmations
         .try_push(dup)
         .expect("BoundedVec full");
-    assert!(!instant_proof.check_leg_references(&s.asset_lookup));
+    assert!(!instant_proof.check_leg_references(s.chain.get_asset_lookup()));
 
     let s_ref = [0u8; 32];
     let s = setup_settlement(0)?;
     let mut instant_proof = build_instant_proof(&mut rng, &s)?;
     instant_proof.leg_affirmations[0].sender.leg_ref = LegRef::new(SettlementRef(s_ref), 0);
-    assert!(!instant_proof.check_leg_references(&s.asset_lookup));
+    assert!(!instant_proof.check_leg_references(s.chain.get_asset_lookup()));
 
     let s = setup_settlement(0)?;
     let mut instant_proof = build_instant_proof(&mut rng, &s)?;
     instant_proof.leg_affirmations[0].receiver.leg_ref = LegRef::new(SettlementRef(s_ref), 0);
-    assert!(!instant_proof.check_leg_references(&s.asset_lookup));
+    assert!(!instant_proof.check_leg_references(s.chain.get_asset_lookup()));
 
     let s = setup_settlement(1)?;
     let mut instant_proof = build_instant_proof(&mut rng, &s)?;
     instant_proof.leg_affirmations[0].mediators = Default::default();
-    assert!(!instant_proof.check_leg_references(&s.asset_lookup));
+    assert!(!instant_proof.check_leg_references(s.chain.get_asset_lookup()));
 
     let s = setup_settlement(1)?;
     let mut instant_proof = build_instant_proof(&mut rng, &s)?;
     instant_proof.leg_affirmations[0].mediators[0].leg_ref = LegRef::new(SettlementRef(s_ref), 0);
-    assert!(!instant_proof.check_leg_references(&s.asset_lookup));
+    assert!(!instant_proof.check_leg_references(s.chain.get_asset_lookup()));
 
     let s = setup_settlement(0)?;
     let batched_proof = build_batched_proof(&mut rng, &s)?;

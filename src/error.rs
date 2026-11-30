@@ -185,6 +185,11 @@ pub enum Error {
     #[error("Account state changed since the proof was started")]
     AccountStateChanged,
 
+    /// An affirmation's leg reference, a leg's mediator count or a mediator's acceptance does not
+    /// match the settlement.
+    #[error("Instant settlement leg affirmations do not match the settlement")]
+    InvalidLegReferences,
+
     /// The settlement has a different number of legs than the affirmations given for it.
     #[error("Settlement has {expected} legs but {actual} are given")]
     LegCountMismatch { expected: usize, actual: usize },
