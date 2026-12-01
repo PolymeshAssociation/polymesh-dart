@@ -287,7 +287,7 @@ pub struct FeeAccountAssetState {
     pub current_state: FeeAccountState,
     /// State after the last state change, awaiting the result of the transaction carrying its
     /// proof. A state change sets it and a new one replaces it. A proof constructor that errors
-    /// restores the value it had before the call. `commit_pending_state` makes it
+    /// restores the value it had before the call, except after `init` of a host split protocol. `commit_pending_state` makes it
     /// `current_state` once the chain accepts the transaction; set it to `None` if the chain
     /// rejects it.
     pub pending_state: Option<FeeAccountState>,
@@ -377,7 +377,12 @@ impl FeeAccountAssetState {
         self.state_change(|state| Ok(state.get_state_for_payment(amount)?))
     }
 
-    /// Runs `f` and, if it errors, restores `pending_state` to its value before the call.
+    /// Runs `f` and, if it errors, restores `pending_state` to its value before the call. In a host
+    /// split protocol only `init` does this itself. `finish` does not take the account state, so a
+    /// failed device step or `finish` leaves `pending_state` set unless the caller wraps everything
+    /// from `init` to `finish` in this method, which needs a synchronous device step. Otherwise the
+    /// caller saves `pending_state` before `init` and restores it on failure. The protocols have no
+    /// abort method.
     pub fn rollback_pending_state_on_error<T>(
         &mut self,
         f: impl FnOnce(&mut Self) -> Result<T, Error>,

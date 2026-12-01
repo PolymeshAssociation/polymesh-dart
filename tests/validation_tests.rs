@@ -22,6 +22,14 @@ struct SettlementSetup {
 /// Build a minimal chain with a configurable number of mediators, mint assets to the
 /// issuer, and produce an un-submitted `SettlementProof`.
 fn setup_settlement(num_mediators: usize) -> Result<SettlementSetup> {
+    setup_settlement_with_config(num_mediators, LegConfig::default())
+}
+
+/// `setup_settlement` with the leg encrypted under `config`.
+fn setup_settlement_with_config(
+    num_mediators: usize,
+    config: LegConfig,
+) -> Result<SettlementSetup> {
     let mut rng = rand::thread_rng();
 
     let mut chain = DartChainState::new()?;
@@ -87,7 +95,7 @@ fn setup_settlement(num_mediators: usize) -> Result<SettlementSetup> {
             receiver: investor_acct.public_keys(),
             asset,
             amount,
-            config: LegConfig::default(),
+            config,
             public_enc_keys: vec![],
         })
         .encrypt_and_prove(&mut rng, chain.asset_tree())?;
@@ -132,16 +140,21 @@ fn build_instant_proof(
     )?;
     let mut builder = InstantSettlementProofBuilder::new(s.settlement.clone());
     builder.add_leg(sender, receiver)?;
-    for acct in s.mediator_accts.iter().flatten() {
+    let revealed = s.leg_enc.is_asset_id_revealed()?;
+    for (asset_mediator_index, acct) in s.mediator_accts.iter().flatten().enumerate() {
         let keys = acct.keys();
-        let (mediator_index, _) = s
-            .leg_enc
-            .find_mediator(&keys.enc, &keys.acct.public)?
-            .expect("Account is a mediator of the leg");
-        let mediator_id = mediator_index as MediatorId;
-        let med_enc = s.leg_enc.mediator_encryption(mediator_id)?;
-        let proof =
-            MediatorAffirmationProof::new(rng, &s.leg_ref, &med_enc, &keys, mediator_id, true)?;
+        let proof = if revealed {
+            let mediator_id = asset_mediator_index as MediatorId;
+            MediatorAffirmationProof::new_revealed(rng, &s.leg_ref, &keys, mediator_id, true)?
+        } else {
+            let (mediator_index, _) = s
+                .leg_enc
+                .find_mediator(&keys.enc, &keys.acct.public)?
+                .expect("Account is a mediator of the leg");
+            let mediator_id = mediator_index as MediatorId;
+            let med_enc = s.leg_enc.mediator_encryption(mediator_id)?;
+            MediatorAffirmationProof::new(rng, &s.leg_ref, &med_enc, &keys, mediator_id, true)?
+        };
         builder.add_mediator_affirmation(s.leg_ref.leg_id(), proof)?;
     }
     Ok(builder.build()?)
@@ -318,6 +331,31 @@ fn test_instant_settlement_verify() -> Result<()> {
     mediators.swap(0, 1);
     swapped.leg_affirmations[0].mediators = mediators.try_into().expect("Same mediator count");
     s.chain.verify_instant_settlement(&swapped, &[])?;
+    Ok(())
+}
+
+#[test]
+fn test_instant_settlement_verify_revealed_asset_id() -> Result<()> {
+    let mut rng = rand::thread_rng();
+    let config = LegConfig {
+        reveal_asset_id: true,
+        ..Default::default()
+    };
+    let s = setup_settlement_with_config(2, config)?;
+    let proof = build_instant_proof(&mut rng, &s)?;
+    s.chain.verify_instant_settlement(&proof, &[])?;
+
+    // A key index past the asset's mediators passes the leg reference checks.
+    let mut unknown_mediator = proof.clone();
+    unknown_mediator.leg_affirmations[0].mediators[1].key_index = 2;
+    let err = s
+        .chain
+        .verify_instant_settlement(&unknown_mediator, &[])
+        .unwrap_err();
+    assert!(matches!(
+        err.downcast_ref::<Error>(),
+        Some(Error::MediatorNotFound(2))
+    ));
     Ok(())
 }
 
