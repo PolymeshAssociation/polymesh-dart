@@ -140,11 +140,16 @@ fn build_instant_proof(
     )?;
     let mut builder = InstantSettlementProofBuilder::new(s.settlement.clone());
     builder.add_leg(sender, receiver)?;
+    let asset_mediators = s.chain.get_asset_state(s.asset_id)?.keys.mediators;
     let revealed = s.leg_enc.is_asset_id_revealed()?;
-    for (asset_mediator_index, acct) in s.mediator_accts.iter().flatten().enumerate() {
+    for acct in s.mediator_accts.iter().flatten() {
         let keys = acct.keys();
         let proof = if revealed {
-            let mediator_id = asset_mediator_index as MediatorId;
+            let mediator_index = asset_mediators
+                .iter()
+                .position(|key| *key == keys.acct.public)
+                .expect("Account is a mediator of the asset");
+            let mediator_id = mediator_index as MediatorId;
             MediatorAffirmationProof::new_revealed(rng, &s.leg_ref, &keys, mediator_id, true)?
         } else {
             let (mediator_index, _) = s
