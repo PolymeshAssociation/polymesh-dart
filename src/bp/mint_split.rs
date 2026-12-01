@@ -61,61 +61,63 @@ impl<
         nonce: &[u8],
         tree_lookup: &impl CurveTreeLookup<ACCOUNT_TREE_L, ACCOUNT_TREE_M, C>,
     ) -> Result<(Self, MintDeviceRequest), Error> {
-        let pk_aff = pk.acct.get_affine()?;
-        let pk_enc = pk.enc.get_affine()?;
+        account_state.rollback_pending_state_on_error(|account_state| {
+            let pk_aff = pk.acct.get_affine()?;
+            let pk_enc = pk.enc.get_affine()?;
 
-        let state_change = account_state.mint(amount)?;
-        let updated_commitment = state_change.commitment()?;
-        let leaf_path = state_change.get_path(tree_lookup)?;
+            let state_change = account_state.mint(amount)?;
+            let updated_commitment = state_change.commitment()?;
+            let leaf_path = state_change.get_path(tree_lookup)?;
 
-        let root = tree_lookup.root()?;
-        let root = root.root_node()?;
+            let root = tree_lookup.root()?;
+            let root = root.root_node()?;
 
-        let (protocol, mut even_prover, odd_prover, nullifier) =
-            BPMintTxnProofPartialProtocol::init::<_, C::DLogParams0, C::DLogParams1, _>(
-                rng,
-                amount,
-                &state_change.current_state,
-                &state_change.new_state,
-                state_change.new_commitment,
-                leaf_path,
-                &root,
-                nonce,
-                C::parameters(),
-                dart_gens().account_comm_key(),
-            )?;
+            let (protocol, mut even_prover, odd_prover, nullifier) =
+                BPMintTxnProofPartialProtocol::init::<_, C::DLogParams0, C::DLogParams1, _>(
+                    rng,
+                    amount,
+                    &state_change.current_state,
+                    &state_change.new_state,
+                    state_change.new_commitment,
+                    leaf_path,
+                    &root,
+                    nonce,
+                    C::parameters(),
+                    dart_gens().account_comm_key(),
+                )?;
 
-        let challenge_h = even_prover
-            .transcript()
-            .challenge_scalar::<PallasScalar>(TXN_CHALLENGE_LABEL);
-        let challenge_h_bytes = serialize_challenge(&challenge_h)?;
+            let challenge_h = even_prover
+                .transcript()
+                .challenge_scalar::<PallasScalar>(TXN_CHALLENGE_LABEL);
+            let challenge_h_bytes = serialize_challenge(&challenge_h)?;
 
-        let device_request = MintDeviceRequest {
-            challenge_h_bytes,
-            nonce: nonce.to_vec(),
-            pk_aff: CompressedAffine::try_from(pk_aff)?,
-            pk_enc: CompressedAffine::try_from(pk_enc)?,
-            txn_type: DeviceTxnType::Mint {
-                asset_id: account_state.asset_id(),
-                amount,
-            },
-        };
+            let device_request = MintDeviceRequest {
+                challenge_h_bytes,
+                nonce: nonce.to_vec(),
+                pk_aff: CompressedAffine::try_from(pk_aff)?,
+                pk_enc: CompressedAffine::try_from(pk_enc)?,
+                txn_type: DeviceTxnType::Mint {
+                    asset_id: account_state.asset_id(),
+                    amount,
+                },
+            };
 
-        Ok((
-            Self {
-                protocol,
-                even_prover,
-                odd_prover,
-                nullifier,
-                updated_commitment,
-                pk: pk.acct,
-                pk_enc: pk.enc,
-                asset_id: account_state.asset_id(),
-                amount,
-                _marker: core::marker::PhantomData,
-            },
-            device_request,
-        ))
+            Ok((
+                Self {
+                    protocol,
+                    even_prover,
+                    odd_prover,
+                    nullifier,
+                    updated_commitment,
+                    pk: pk.acct,
+                    pk_enc: pk.enc,
+                    asset_id: account_state.asset_id(),
+                    amount,
+                    _marker: core::marker::PhantomData,
+                },
+                device_request,
+            ))
+        })
     }
 
     pub fn finish<R: RngCore + CryptoRng, T: DartLimits>(

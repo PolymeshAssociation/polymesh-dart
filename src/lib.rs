@@ -17,7 +17,7 @@ mod serde_impl;
 pub use serde_impl::*;
 
 mod error;
-pub use error::Error;
+pub use error::{Error, KeyPairInconsistency, KeyPairKind};
 
 #[cfg(feature = "host_proofs")]
 pub mod curve_tree;
@@ -29,6 +29,13 @@ pub use polymesh_dart_common::{
     FEE_ASSET_ID, FEE_BALANCE_BITS, LegId, MAX_ASSET_ID, MAX_BALANCE, MAX_CURVE_TREE_GENS,
     MediatorId, PendingTxnCounter,
 };
+
+/// `s` without a leading `0x` or `0X`.
+pub fn strip_hex_prefix(s: &str) -> &str {
+    s.strip_prefix("0x")
+        .or_else(|| s.strip_prefix("0X"))
+        .unwrap_or(s)
+}
 
 #[cfg(feature = "sp-io")]
 pub fn blake2_256<T: codec::Encode>(data: &T) -> [u8; 32] {

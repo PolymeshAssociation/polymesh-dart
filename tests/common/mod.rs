@@ -165,20 +165,20 @@ impl DartUserAccountInner {
     ) -> Result<()> {
         log::info!("Sender decrypts the leg");
         let leg_enc = chain.get_settlement_leg(leg_ref)?.enc.clone();
-        let leg = leg_enc.decrypt(LegRole::sender(), &self.keys)?;
+        let leg = leg_enc.decrypt_partial(LegRole::sender(), &self.keys)?;
 
-        if asset_id != leg.asset_id() {
+        if asset_id != leg.asset_id {
             return Err(anyhow!(
                 "Asset ID {} does not match leg asset ID {}",
                 asset_id,
-                leg.asset_id()
+                leg.asset_id
             ));
         }
-        if amount != leg.amount() {
+        if amount != leg.amount {
             return Err(anyhow!(
                 "Amount {} does not match leg amount {}",
                 amount,
-                leg.amount()
+                leg.amount
             ));
         }
 
@@ -216,20 +216,20 @@ impl DartUserAccountInner {
     ) -> Result<()> {
         log::info!("Receiver decrypts the leg");
         let leg_enc = chain.get_settlement_leg(leg_ref)?.enc.clone();
-        let leg = leg_enc.decrypt(LegRole::receiver(), &self.keys)?;
+        let leg = leg_enc.decrypt_partial(LegRole::receiver(), &self.keys)?;
 
-        if asset_id != leg.asset_id() {
+        if asset_id != leg.asset_id {
             return Err(anyhow!(
                 "Asset ID {} does not match leg asset ID {}",
                 asset_id,
-                leg.asset_id()
+                leg.asset_id
             ));
         }
-        if amount != leg.amount() {
+        if amount != leg.amount {
             return Err(anyhow!(
                 "Amount {} does not match leg amount {}",
                 amount,
-                leg.amount()
+                leg.amount
             ));
         }
 
@@ -266,20 +266,20 @@ impl DartUserAccountInner {
         amount: Balance,
     ) -> Result<InstantSenderAffirmationProof> {
         log::info!("Sender decrypts the leg");
-        let leg = leg_enc.decrypt(LegRole::sender(), &self.keys)?;
+        let leg = leg_enc.decrypt_partial(LegRole::sender(), &self.keys)?;
 
-        if asset_id != leg.asset_id() {
+        if asset_id != leg.asset_id {
             return Err(anyhow!(
                 "Asset ID {} does not match leg asset ID {}",
                 asset_id,
-                leg.asset_id()
+                leg.asset_id
             ));
         }
-        if amount != leg.amount() {
+        if amount != leg.amount {
             return Err(anyhow!(
                 "Amount {} does not match leg amount {}",
                 amount,
-                leg.amount()
+                leg.amount
             ));
         }
 
@@ -320,20 +320,20 @@ impl DartUserAccountInner {
         amount: Balance,
     ) -> Result<InstantReceiverAffirmationProof> {
         log::info!("Receiver decrypts the leg");
-        let leg = leg_enc.decrypt(LegRole::receiver(), &self.keys)?;
+        let leg = leg_enc.decrypt_partial(LegRole::receiver(), &self.keys)?;
 
-        if asset_id != leg.asset_id() {
+        if asset_id != leg.asset_id {
             return Err(anyhow!(
                 "Asset ID {} does not match leg asset ID {}",
                 asset_id,
-                leg.asset_id()
+                leg.asset_id
             ));
         }
-        if amount != leg.amount() {
+        if amount != leg.amount {
             return Err(anyhow!(
                 "Amount {} does not match leg amount {}",
                 amount,
-                leg.amount()
+                leg.amount
             ));
         }
 
@@ -414,7 +414,9 @@ impl DartUserAccountInner {
     ) -> Result<()> {
         log::info!("Mediator decrypts the leg");
         let leg_data = chain.get_settlement_leg(leg_ref)?;
-        let leg = leg_data.enc.decrypt(LegRole::mediator(0), &self.keys)?;
+        let leg = leg_data
+            .enc
+            .decrypt_partial(LegRole::mediator(0), &self.keys)?;
         log::info!("Mediator's view of the leg: {:?}", leg);
 
         // Create the mediator affirmation proof. A leg with a revealed asset-id has no mediator
@@ -438,10 +440,10 @@ impl DartUserAccountInner {
         chain: &DartChainState,
         leg_ref: &LegRef,
         role: LegRole,
-    ) -> Result<Leg> {
+    ) -> Result<DecryptedLeg> {
         log::info!("Decrypting leg for role: {:?}", role);
         let leg_data = chain.get_settlement_leg(leg_ref)?;
-        let leg = leg_data.enc.decrypt(role, &self.keys)?;
+        let leg = leg_data.enc.decrypt_partial(role, &self.keys)?;
         log::info!("Decrypted leg: {:?}", leg);
         Ok(leg)
     }
@@ -455,9 +457,9 @@ impl DartUserAccountInner {
     ) -> Result<()> {
         log::info!("Receiver decrypts the leg for claim");
         let leg_enc = chain.get_settlement_leg(leg_ref)?.enc.clone();
-        let leg = leg_enc.decrypt(LegRole::receiver(), &self.keys)?;
-        let asset_id = leg.asset_id();
-        let amount = leg.amount();
+        let leg = leg_enc.decrypt_partial(LegRole::receiver(), &self.keys)?;
+        let asset_id = leg.asset_id;
+        let amount = leg.amount;
 
         // Get the asset state for the account.
         let asset_state = self
@@ -490,8 +492,8 @@ impl DartUserAccountInner {
         leg_ref: &LegRef,
     ) -> Result<()> {
         let leg_enc = chain.get_settlement_leg(leg_ref)?.enc.clone();
-        let leg = leg_enc.decrypt(LegRole::sender(), &self.keys)?;
-        let asset_id = leg.asset_id();
+        let leg = leg_enc.decrypt_partial(LegRole::sender(), &self.keys)?;
+        let asset_id = leg.asset_id;
 
         // Get the asset state for the account.
         let asset_state = self
@@ -506,7 +508,7 @@ impl DartUserAccountInner {
             &self.keys,
             leg_ref,
             &leg_enc,
-            leg.amount(),
+            leg.amount,
             asset_state,
             account_tree,
         )?;
@@ -525,9 +527,9 @@ impl DartUserAccountInner {
     ) -> Result<()> {
         log::info!("Sender decrypts the leg for reversal");
         let leg_enc = chain.get_settlement_leg(leg_ref)?.enc.clone();
-        let leg = leg_enc.decrypt(LegRole::sender(), &self.keys)?;
-        let asset_id = leg.asset_id();
-        let amount = leg.amount();
+        let leg = leg_enc.decrypt_partial(LegRole::sender(), &self.keys)?;
+        let asset_id = leg.asset_id;
+        let amount = leg.amount;
 
         // Get the asset state for the account.
         let asset_state = self
@@ -747,7 +749,7 @@ impl DartUserAccount {
         chain: &DartChainState,
         leg_ref: &LegRef,
         role: LegRole,
-    ) -> Result<Leg> {
+    ) -> Result<DecryptedLeg> {
         self.0.read().unwrap().decrypt_leg(chain, leg_ref, role)
     }
 
@@ -2146,12 +2148,33 @@ impl DartChainState {
         proof
             .verify(&self.asset_tree, asset_lookup, &mut rng)
             .context("Invalid settlement proof")?;
+        proof
+            .batched_verify(&self.asset_tree, asset_lookup, &mut rng)
+            .context("Invalid settlement proof (batched)")?;
 
         // Save the settlement.
         let settlement = DartSettlement::from_proof(proof, asset_lookup)?;
         self.settlements.insert(settlement_ref, settlement);
 
         Ok(settlement_ref)
+    }
+
+    /// Verify an instant settlement proof against the current trees with `ctx`.
+    pub fn verify_instant_settlement(
+        &self,
+        proof: &InstantSettlementProof<()>,
+        ctx: &[u8],
+    ) -> Result<()> {
+        let mut rng = new_rng();
+        proof
+            .verify_with_context(
+                ctx,
+                &self.asset_tree,
+                &self.account_tree,
+                self.get_asset_lookup(),
+                &mut rng,
+            )
+            .context("Invalid instant settlement proof")
     }
 
     /// Create, affirm and execute an instant settlement.
@@ -2181,18 +2204,8 @@ impl DartChainState {
         let mut rng = new_rng();
         let asset_lookup = self.get_asset_lookup();
 
-        // Ensure leg affirmation references are valid.
-        if !proof.check_leg_references(asset_lookup) {
-            return Err(anyhow!(
-                "Invalid leg references in instant settlement proof"
-            ));
-        }
-
-        // verify the settlement proof.
-        proof
-            .settlement
-            .verify(&self.asset_tree, asset_lookup, &mut rng)
-            .context("Invalid settlement proof")?;
+        // Verify the settlement proof and all leg affirmations.
+        self.verify_instant_settlement(&proof, &[])?;
 
         // Create the settlement.
         let mut settlement = DartSettlement::from_proof(proof.settlement, asset_lookup)?;

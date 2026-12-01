@@ -212,9 +212,9 @@ impl core::fmt::Debug for CompressedBaseField {
 impl CompressedBaseField {
     /// Creates a `CompressedBaseField` from a hex string.
     pub fn from_str(s: &str) -> Result<Self, Error> {
-        let offset = if s.starts_with("0x") { 2 } else { 0 };
         let mut field = [0u8; ARK_EC_BASE_FIELD_SIZE];
-        hex::decode_to_slice(&s[offset..], &mut field[..]).map_err(|_| Error::HexDecodeError)?;
+        hex::decode_to_slice(strip_hex_prefix(s), &mut field[..])
+            .map_err(|_| Error::HexDecodeError)?;
         Ok(Self(field))
     }
 
@@ -293,9 +293,9 @@ impl CompressedAffine {
 
     /// Creates a `CompressedAffine` from a hex string.
     pub fn from_str(s: &str) -> Result<Self, Error> {
-        let offset = if s.starts_with("0x") { 2 } else { 0 };
         let mut point = [0u8; ARK_EC_POINT_SIZE];
-        hex::decode_to_slice(&s[offset..], &mut point[..]).map_err(|_| Error::HexDecodeError)?;
+        hex::decode_to_slice(strip_hex_prefix(s), &mut point[..])
+            .map_err(|_| Error::HexDecodeError)?;
         Ok(Self(point))
     }
 

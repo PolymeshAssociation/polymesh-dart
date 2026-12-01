@@ -297,7 +297,14 @@ impl AccountAssetStateChange {
 #[derive(Clone, Debug, Encode, Decode, DecodeWithMemTracking)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub struct AccountAssetState {
+    /// State whose commitment is the account's latest leaf in the curve tree. Every new proof
+    /// spends this state.
     pub current_state: AccountState,
+    /// State after the last state change, awaiting the result of the transaction carrying its
+    /// proof. A state change sets it and a new one replaces it. A proof constructor that errors
+    /// restores the value it had before the call, except after `init` of a host split protocol. `commit_pending_state` makes it
+    /// `current_state` once the chain accepts the transaction; set it to `None` if the chain
+    /// rejects it.
     pub pending_state: Option<AccountState>,
 }
 
@@ -406,6 +413,24 @@ impl AccountAssetState {
         self.state_change(|state| Ok(state.get_state_for_decreasing_counter(None)?))
     }
 
+    /// Runs `f` and, if it errors, restores `pending_state` to its value before the call. In a host
+    /// split protocol only `init` does this itself. `finish` does not take the account state, so a
+    /// failed device step or `finish` leaves `pending_state` set unless the caller wraps everything
+    /// from `init` to `finish` in this method, which needs a synchronous device step. Otherwise the
+    /// caller saves `pending_state` before `init` and restores it on failure. The protocols have no
+    /// abort method.
+    pub fn rollback_pending_state_on_error<T>(
+        &mut self,
+        f: impl FnOnce(&mut Self) -> Result<T, Error>,
+    ) -> Result<T, Error> {
+        let pending_state = self.pending_state.clone();
+        let result = f(self);
+        if result.is_err() {
+            self.pending_state = pending_state;
+        }
+        result
+    }
+
     pub fn commit_pending_state(&mut self) -> Result<bool, Error> {
         match self.pending_state.take() {
             Some(pending_state) => {
@@ -428,59 +453,6 @@ pub struct BatchedAccountAssetRegistrationProof<T: DartLimits = ()> {
 
 impl<T: DartLimits> BatchedAccountAssetRegistrationProof<T> {
     /// Generate a new batched account asset registration proof.
-    #[cfg(feature = "parallel")]
-    pub fn new<R: RngCore + CryptoRng + Sync + Send + Clone>(
-        rng: &mut R,
-        account_assets: &[(
-            AccountKeys,
-            AssetId,
-            NullifierSkGenCounter,
-            Option<EncryptionPublicKey>,
-        )],
-        identity: &[u8],
-        tree_params: &CurveTreeParameters<AccountTreeConfig>,
-    ) -> Result<(Self, Vec<AccountAssetState>), Error> {
-        use rand_chacha::ChaChaRng;
-        use rand_core::SeedableRng;
-        let rngs: Vec<ChaChaRng> = (0..account_assets.len())
-            .map(|_| {
-                let mut buf = [0_u8; 32];
-                rng.fill_bytes(&mut buf);
-                ChaChaRng::from_seed(buf)
-            })
-            .collect();
-        let proofs_and_states = account_assets
-            .par_iter()
-            .zip(rngs.into_par_iter())
-            .with_min_len(4)
-            .map(|((account, asset_id, counter, pk_t), mut rng)| {
-                AccountAssetRegistrationProof::new(
-                    &mut rng,
-                    account,
-                    *asset_id,
-                    *counter,
-                    identity,
-                    tree_params,
-                    *pk_t,
-                )
-            })
-            .collect::<Result<Vec<_>, Error>>()?;
-
-        let mut proofs = BoundedVec::with_bounded_capacity(account_assets.len());
-        let mut states = Vec::with_capacity(account_assets.len());
-
-        for (proof, state) in proofs_and_states {
-            proofs
-                .try_push(proof)
-                .map_err(|_| Error::TooManyAccountAssetRegProofs)?;
-            states.push(state);
-        }
-
-        Ok((Self { proofs }, states))
-    }
-
-    /// Generate a new batched account asset registration proof.
-    #[cfg(not(feature = "parallel"))]
     pub fn new<R: RngCore + CryptoRng>(
         rng: &mut R,
         account_assets: &[(
@@ -492,52 +464,36 @@ impl<T: DartLimits> BatchedAccountAssetRegistrationProof<T> {
         identity: &[u8],
         tree_params: &CurveTreeParameters<AccountTreeConfig>,
     ) -> Result<(Self, Vec<AccountAssetState>), Error> {
-        let mut proofs = BoundedVec::with_bounded_capacity(account_assets.len());
-        let mut states = Vec::with_capacity(account_assets.len());
+        let proof_rngs = reseed_rngs(rng, account_assets.len());
 
-        for (account, asset_id, counter, pk_t) in account_assets {
-            let (proof, state) = AccountAssetRegistrationProof::new(
-                rng,
-                account,
-                *asset_id,
-                *counter,
-                identity,
-                tree_params,
-                *pk_t,
-            )?;
-            proofs
-                .try_push(proof)
-                .map_err(|_| Error::TooManyAccountAssetRegProofs)?;
-            states.push(state);
-        }
+        #[cfg(feature = "parallel")]
+        let account_assets = account_assets.par_iter().zip(proof_rngs).with_min_len(4);
+        #[cfg(not(feature = "parallel"))]
+        let account_assets = account_assets.iter().zip(proof_rngs);
 
+        let (proofs, states): (Vec<_>, Vec<_>) = account_assets
+            .map(|((account, asset_id, counter, pk_t), mut rng)| {
+                AccountAssetRegistrationProof::new(
+                    &mut rng,
+                    account,
+                    *asset_id,
+                    *counter,
+                    identity,
+                    tree_params,
+                    *pk_t,
+                )
+            })
+            .collect::<Result<Vec<_>, Error>>()?
+            .into_iter()
+            .unzip();
+
+        let proofs = proofs
+            .try_into()
+            .map_err(|_| Error::TooManyAccountAssetRegProofs)?;
         Ok((Self { proofs }, states))
     }
 
     /// Verify the batched account asset registration proof.
-    #[cfg(feature = "parallel")]
-    pub fn verify<R: RngCore + CryptoRng + Sync + Send + Clone>(
-        &self,
-        identity: &[u8],
-        tree_params: &CurveTreeParameters<AccountTreeConfig>,
-        rng: &mut R,
-        asset_lookup: &AssetPkTLookup,
-    ) -> Result<(), Error> {
-        if self.proofs.len() == 0 {
-            return Ok(());
-        }
-        self.proofs
-            .par_iter()
-            .map_init(
-                || rng.clone(),
-                |rng, proof| proof.verify(identity, tree_params, rng, asset_lookup),
-            )
-            .collect::<Result<(), Error>>()?;
-        Ok(())
-    }
-
-    /// Verify the batched account asset registration proof.
-    #[cfg(not(feature = "parallel"))]
     pub fn verify<R: RngCore + CryptoRng>(
         &self,
         identity: &[u8],
@@ -545,15 +501,22 @@ impl<T: DartLimits> BatchedAccountAssetRegistrationProof<T> {
         rng: &mut R,
         asset_lookup: &AssetPkTLookup,
     ) -> Result<(), Error> {
-        for proof in &self.proofs {
-            proof.verify(identity, tree_params, rng, asset_lookup)?;
-        }
-        Ok(())
+        let proof_rngs = reseed_rngs(rng, self.proofs.len());
+
+        #[cfg(feature = "parallel")]
+        let proofs = self.proofs.par_iter().zip(proof_rngs);
+        #[cfg(not(feature = "parallel"))]
+        let proofs = self.proofs.iter().zip(proof_rngs);
+
+        proofs
+            .map(|(proof, mut proof_rng)| {
+                proof.verify(identity, tree_params, &mut proof_rng, asset_lookup)
+            })
+            .collect()
     }
 
     /// Verify the batched account asset registration proof.
-    #[cfg(feature = "parallel")]
-    pub fn batched_verify<R: RngCore + CryptoRng + Sync + Send + Clone>(
+    pub fn batched_verify<R: RngCore + CryptoRng>(
         &self,
         identity: &[u8],
         tree_params: &CurveTreeParameters<AccountTreeConfig>,
@@ -564,52 +527,31 @@ impl<T: DartLimits> BatchedAccountAssetRegistrationProof<T> {
             return self.verify(identity, tree_params, rng, asset_lookup);
         }
 
+        #[cfg(feature = "parallel")]
         let tuples = self
             .proofs
             .par_iter()
-            .map_init(
-                || rng.clone(),
-                |rng, proof| {
-                    let guard = RandomizedMultCheckerGuard::new(PallasScalar::rand(rng));
-                    guard.with_err(Error::RMCVerifyError, |rmc| {
-                        proof.batched_verify(identity, tree_params, rng, asset_lookup, rmc)
-                    })
-                },
-            )
+            .zip(reseed_rngs(rng, self.proofs.len()))
+            .map(|(proof, mut proof_rng)| {
+                let guard = RandomizedMultCheckerGuard::new(PallasScalar::rand(&mut proof_rng));
+                guard.with_err(Error::RMCVerifyError, |rmc| {
+                    proof.batched_verify(identity, tree_params, &mut proof_rng, asset_lookup, rmc)
+                })
+            })
             .collect::<Result<Vec<_>, Error>>()?;
 
-        bulletproofs::r1cs::batch_verify_with_rng(
-            tuples,
-            tree_params.even_parameters.pc_gens(),
-            tree_params.even_parameters.bp_gens(),
-            rng,
-        )?;
-
-        Ok(())
-    }
-
-    /// Verify the batched account asset registration proof.
-    #[cfg(not(feature = "parallel"))]
-    pub fn batched_verify<R: RngCore + CryptoRng + Sync + Send + Clone>(
-        &self,
-        identity: &[u8],
-        tree_params: &CurveTreeParameters<AccountTreeConfig>,
-        rng: &mut R,
-        asset_lookup: &AssetPkTLookup,
-    ) -> Result<(), Error> {
-        if self.proofs.len() < 2 {
-            return self.verify(identity, tree_params, rng, asset_lookup);
-        }
-        let mut tuples = Vec::with_capacity(self.proofs.len());
-
-        let guard = RandomizedMultCheckerGuard::new(PallasScalar::rand(rng));
-        guard.with_err(Error::RMCVerifyError, |rmc| {
-            for proof in &self.proofs {
-                let tuple = proof.batched_verify(identity, tree_params, rng, asset_lookup, rmc)?;
-                tuples.push(tuple);
-            }
-            Ok(())
-        })?;
+        #[cfg(not(feature = "parallel"))]
+        let tuples = {
+            let guard = RandomizedMultCheckerGuard::new(PallasScalar::rand(rng));
+            guard.with_err(Error::RMCVerifyError, |rmc| {
+                self.proofs
+                    .iter()
+                    .map(|proof| {
+                        proof.batched_verify(identity, tree_params, rng, asset_lookup, rmc)
+                    })
+                    .collect::<Result<Vec<_>, Error>>()
+            })?
+        };
 
         bulletproofs::r1cs::batch_verify_with_rng(
             tuples,

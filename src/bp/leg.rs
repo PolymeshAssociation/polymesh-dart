@@ -84,9 +84,8 @@ impl core::str::FromStr for SettlementRef {
     type Err = hex::FromHexError;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        let offset = if s.starts_with("0x") { 2 } else { 0 };
         let mut buf = [0u8; 32];
-        hex::decode_to_slice(&s[offset..], &mut buf[..])?;
+        hex::decode_to_slice(strip_hex_prefix(s), &mut buf[..])?;
         Ok(SettlementRef(buf))
     }
 }
@@ -278,6 +277,67 @@ pub struct Leg {
     /// The amount for the asset in the leg.
     #[cfg_attr(feature = "utoipa", schema(examples(1000), value_type = u64))]
     pub amount: Balance,
+}
+
+/// A leg decrypted with the keys of one of its roles. `sender` or `receiver` is `None` when the leg
+/// hides that party's key from the decrypting sender or receiver.
+#[derive(
+    Copy,
+    Clone,
+    Debug,
+    MaxEncodedLen,
+    Encode,
+    Decode,
+    DecodeWithMemTracking,
+    TypeInfo,
+    PartialEq,
+    Eq,
+    Hash,
+)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct DecryptedLeg {
+    /// The sender's encryption public key.
+    #[cfg_attr(feature = "utoipa", schema(value_type = Option<String>, format = Binary, examples("0xceae8587b3e968b9669df8eb715f73bcf3f7a9cd3c61c515a4d80f2ca59c8114")))]
+    pub sender: Option<EncryptionPublicKey>,
+    /// The receiver's encryption public key.
+    #[cfg_attr(feature = "utoipa", schema(value_type = Option<String>, format = Binary, examples("0xceae8587b3e968b9669df8eb715f73bcf3f7a9cd3c61c515a4d80f2ca59c8114")))]
+    pub receiver: Option<EncryptionPublicKey>,
+    /// Asset id.
+    #[cfg_attr(feature = "utoipa", schema(examples(1), value_type = u64))]
+    pub asset_id: AssetId,
+    /// The amount for the asset in the leg.
+    #[cfg_attr(feature = "utoipa", schema(examples(1000), value_type = u64))]
+    pub amount: Balance,
+}
+
+impl From<Leg> for DecryptedLeg {
+    fn from(leg: Leg) -> Self {
+        Self {
+            sender: Some(leg.sender),
+            receiver: Some(leg.receiver),
+            asset_id: leg.asset_id,
+            amount: leg.amount,
+        }
+    }
+}
+
+impl TryFrom<DecryptedLeg> for Leg {
+    type Error = Error;
+
+    /// Errors with `LegDecryptionError` when the sender or receiver key is `None`.
+    fn try_from(leg: DecryptedLeg) -> Result<Self, Error> {
+        Ok(Self {
+            sender: leg.sender.ok_or_else(|| {
+                Error::LegDecryptionError("Receiver cannot see sender".to_string())
+            })?,
+            receiver: leg.receiver.ok_or_else(|| {
+                Error::LegDecryptionError("Sender cannot see receiver".to_string())
+            })?,
+            asset_id: leg.asset_id,
+            amount: leg.amount,
+        })
+    }
 }
 
 impl Leg {
@@ -888,51 +948,6 @@ impl<
         asset_ids
     }
 
-    #[cfg(feature = "parallel")]
-    pub fn verify<R: RngCore + CryptoRng + Send + Sync + Clone>(
-        &self,
-        asset_tree: impl ValidateCurveTreeRoot<ASSET_TREE_L, ASSET_TREE_M, C>,
-        asset_lookup: &AssetKeysLookup,
-        rng: &mut R,
-    ) -> Result<(), Error> {
-        self.verify_with_context(&[], asset_tree, asset_lookup, rng)
-    }
-
-    #[cfg(feature = "parallel")]
-    pub fn verify_with_context<R: RngCore + CryptoRng + Send + Sync + Clone>(
-        &self,
-        ctx: &[u8],
-        asset_tree: impl ValidateCurveTreeRoot<ASSET_TREE_L, ASSET_TREE_M, C>,
-        asset_lookup: &AssetKeysLookup,
-        rng: &mut R,
-    ) -> Result<(), Error> {
-        // Get the curve tree root.
-        let root = asset_tree
-            .get_block_root(self.root_block.into())
-            .ok_or_else(|| {
-                log::error!("Invalid root for settlement proof");
-                Error::CurveTreeRootNotFound
-            })?;
-        let root = root.root_node()?;
-        let memo = &*self.memo;
-        if self.legs.len() > LegId::MAX as usize {
-            return Err(Error::UnsupportedNumberOfLegs(self.legs.len()));
-        }
-        let legs_digest = self.legs_digest();
-        // NOTE: If we don't care which leg failed, then leg.verify could accept an RMC
-        self.legs.par_iter().enumerate().try_for_each_init(
-            || rng.clone(),
-            |rng, (idx, leg)| {
-                let operation_ctx =
-                    leg_proof_initial_ctx(memo, self.root_block, &legs_digest, idx as LegId);
-                let composed_ctx = compose_ctx(ctx, &operation_ctx);
-                leg.verify(&composed_ctx, &root, asset_lookup, rng)
-            },
-        )?;
-        Ok(())
-    }
-
-    #[cfg(not(feature = "parallel"))]
     pub fn verify<R: RngCore + CryptoRng>(
         &self,
         asset_tree: impl ValidateCurveTreeRoot<ASSET_TREE_L, ASSET_TREE_M, C>,
@@ -942,7 +957,6 @@ impl<
         self.verify_with_context(&[], asset_tree, asset_lookup, rng)
     }
 
-    #[cfg(not(feature = "parallel"))]
     pub fn verify_with_context<R: RngCore + CryptoRng>(
         &self,
         ctx: &[u8],
@@ -962,89 +976,22 @@ impl<
             return Err(Error::UnsupportedNumberOfLegs(self.legs.len()));
         }
         let legs_digest = self.legs_digest();
-        for (idx, leg) in self.legs.iter().enumerate() {
+        let proof_rngs = reseed_rngs(rng, self.legs.len());
+
+        #[cfg(feature = "parallel")]
+        let legs = self.legs.par_iter().zip(proof_rngs);
+        #[cfg(not(feature = "parallel"))]
+        let legs = self.legs.iter().zip(proof_rngs);
+
+        // NOTE: If we don't care which leg failed, then leg.verify could accept an RMC
+        legs.enumerate().try_for_each(|(idx, (leg, mut leg_rng))| {
             let operation_ctx =
                 leg_proof_initial_ctx(&self.memo, self.root_block, &legs_digest, idx as LegId);
             let composed_ctx = compose_ctx(ctx, &operation_ctx);
-            leg.verify(&composed_ctx, &root, asset_lookup, rng)?;
-        }
-        Ok(())
+            leg.verify(&composed_ctx, &root, asset_lookup, &mut leg_rng)
+        })
     }
 
-    #[cfg(feature = "parallel")]
-    pub fn batched_verify<R: RngCore + CryptoRng + Send + Sync + Clone>(
-        &self,
-        asset_tree: impl ValidateCurveTreeRoot<ASSET_TREE_L, ASSET_TREE_M, C>,
-        asset_lookup: &AssetKeysLookup,
-        rng: &mut R,
-    ) -> Result<(), Error> {
-        self.batched_verify_with_context(&[], asset_tree, asset_lookup, rng)
-    }
-
-    #[cfg(feature = "parallel")]
-    pub fn batched_verify_with_context<R: RngCore + CryptoRng + Send + Sync + Clone>(
-        &self,
-        ctx: &[u8],
-        asset_tree: impl ValidateCurveTreeRoot<ASSET_TREE_L, ASSET_TREE_M, C>,
-        asset_lookup: &AssetKeysLookup,
-        rng: &mut R,
-    ) -> Result<(), Error> {
-        let batch_size = self.legs.len();
-        if batch_size < 2 {
-            return self.verify_with_context(ctx, asset_tree, asset_lookup, rng);
-        }
-
-        // Get the curve tree root.
-        let root = asset_tree
-            .get_block_root(self.root_block.into())
-            .ok_or_else(|| {
-                log::error!("Invalid root for settlement proof");
-                Error::CurveTreeRootNotFound
-            })?;
-        let root = root.root_node()?;
-        let memo = &*self.memo;
-
-        if self.legs.len() > LegId::MAX as usize {
-            return Err(Error::UnsupportedNumberOfLegs(self.legs.len()));
-        }
-        let legs_digest = self.legs_digest();
-
-        let tuples = self
-            .legs
-            .par_iter()
-            .enumerate()
-            .map_init(
-                || rng.clone(),
-                |rng, (idx, leg)| {
-                    let operation_ctx =
-                        leg_proof_initial_ctx(memo, self.root_block, &legs_digest, idx as LegId);
-                    let composed_ctx = compose_ctx(ctx, &operation_ctx);
-                    let guard = RandomizedMultCheckerGuard::new_using_rng(rng);
-                    guard.with_err(Error::RMCVerifyError, |rmc| {
-                        leg.batched_verify(&composed_ctx, &root, asset_lookup, rng, Some(rmc))
-                    })
-                },
-            )
-            .collect::<Result<Vec<_>, Error>>()?;
-
-        let mut even_tuples = Vec::with_capacity(batch_size);
-        let mut odd_tuples = Vec::with_capacity(batch_size);
-        for (even, odd) in tuples {
-            // If any tuple is empty which can happen when asset id is revealed
-            if !even.fixed_point_scalars.is_empty() {
-                even_tuples.push(even);
-            }
-            if !odd.fixed_point_scalars.is_empty() {
-                odd_tuples.push(odd);
-            }
-        }
-
-        Self::batch_verify_tuples(even_tuples, odd_tuples, rng)?;
-
-        Ok(())
-    }
-
-    #[cfg(not(feature = "parallel"))]
     pub fn batched_verify<R: RngCore + CryptoRng>(
         &self,
         asset_tree: impl ValidateCurveTreeRoot<ASSET_TREE_L, ASSET_TREE_M, C>,
@@ -1054,7 +1001,6 @@ impl<
         self.batched_verify_with_context(&[], asset_tree, asset_lookup, rng)
     }
 
-    #[cfg(not(feature = "parallel"))]
     pub fn batched_verify_with_context<R: RngCore + CryptoRng>(
         &self,
         ctx: &[u8],
@@ -1078,28 +1024,52 @@ impl<
         if self.legs.len() > LegId::MAX as usize {
             return Err(Error::UnsupportedNumberOfLegs(self.legs.len()));
         }
-
         let legs_digest = self.legs_digest();
+        let leg_ctx = |idx: usize| {
+            let operation_ctx =
+                leg_proof_initial_ctx(&self.memo, self.root_block, &legs_digest, idx as LegId);
+            compose_ctx(ctx, &operation_ctx)
+        };
+
+        #[cfg(feature = "parallel")]
+        let tuples = self
+            .legs
+            .par_iter()
+            .zip(reseed_rngs(rng, batch_size))
+            .enumerate()
+            .map(|(idx, (leg, mut leg_rng))| {
+                let guard = RandomizedMultCheckerGuard::new_using_rng(&mut leg_rng);
+                guard.with_err(Error::RMCVerifyError, |rmc| {
+                    leg.batched_verify(&leg_ctx(idx), &root, asset_lookup, &mut leg_rng, Some(rmc))
+                })
+            })
+            .collect::<Result<Vec<_>, Error>>()?;
+
+        #[cfg(not(feature = "parallel"))]
+        let tuples = {
+            let guard = RandomizedMultCheckerGuard::new_using_rng(rng);
+            guard.with_err(Error::RMCVerifyError, |rmc| {
+                self.legs
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, leg)| {
+                        leg.batched_verify(&leg_ctx(idx), &root, asset_lookup, rng, Some(rmc))
+                    })
+                    .collect::<Result<Vec<_>, Error>>()
+            })?
+        };
+
         let mut even_tuples = Vec::with_capacity(batch_size);
         let mut odd_tuples = Vec::with_capacity(batch_size);
-        let guard = RandomizedMultCheckerGuard::new_using_rng(rng);
-        guard.with_err(Error::RMCVerifyError, |rmc| {
-            for (idx, leg) in self.legs.iter().enumerate() {
-                let operation_ctx =
-                    leg_proof_initial_ctx(&self.memo, self.root_block, &legs_digest, idx as LegId);
-                let composed_ctx = compose_ctx(ctx, &operation_ctx);
-                let (even, odd) =
-                    leg.batched_verify(&composed_ctx, &root, asset_lookup, rng, Some(rmc))?;
-                // If any tuple is empty which can happen when asset id is revealed
-                if !even.fixed_point_scalars.is_empty() {
-                    even_tuples.push(even);
-                }
-                if !odd.fixed_point_scalars.is_empty() {
-                    odd_tuples.push(odd);
-                }
+        for (even, odd) in tuples {
+            // If any tuple is empty which can happen when asset id is revealed
+            if !even.fixed_point_scalars.is_empty() {
+                even_tuples.push(even);
             }
-            Ok(())
-        })?;
+            if !odd.fixed_point_scalars.is_empty() {
+                odd_tuples.push(odd);
+            }
+        }
 
         Self::batch_verify_tuples(even_tuples, odd_tuples, rng)?;
 
@@ -1580,6 +1550,13 @@ impl LegEncrypted {
     /// This call is for auditors/mediators to attempt decryption of the leg using their keys.
     ///
     /// Investors should use `try_decrypt` instead.
+    ///
+    /// Errors with `NotAParty` when the key is not an auditor/mediator key of the leg, and with
+    /// `AmountExceedsBound` when it is but the amount is above `max_amount`. A mediator match for
+    /// `affirmation_key` overrides `key_index`, and then an asset-id above `max_asset_id` errors with
+    /// `AssetIdExceedsBound`. Otherwise an asset-id above `max_asset_id` is reported as `NotAParty`.
+    /// When the asset-id is revealed, only the amount identifies the key, so a failure is
+    /// `NotAPartyOrAmountExceedsBound`.
     pub fn try_decrypt_with_key(
         &self,
         keys: &EncryptionKeyPair,
@@ -1590,66 +1567,71 @@ impl LegEncrypted {
     ) -> Result<(Leg, LegRole), Error> {
         let enc_gen = dart_gens().leg_asset_value_gen();
         let leg_enc = self.decode()?;
-        let (key_index, (sender, receiver, asset_id, amount)) = if let Some(key_index) = key_index {
-            // The key index is provided, use it directly.
-            (
-                key_index,
-                leg_enc.decrypt_given_key_with_limits(
-                    &keys.secret.0.0,
-                    false,
-                    key_index,
-                    enc_gen,
-                    max_asset_id,
-                    max_amount,
-                )?,
-            )
-        } else {
-            // No key index provided, try all key indices until one works.
-            let max_keys = leg_enc.eph_pk_enc_keys.len();
-            let mut idx = 0;
-            loop {
-                if let Ok(res) = leg_enc.decrypt_given_key_with_limits(
-                    &keys.secret.0.0,
+        let sk_inv = invert_secret_key(&keys.secret.0.0)?;
+
+        let mediator = match affirmation_key {
+            Some(affirmation_key) => {
+                find_mediator_given_sk_inv(&leg_enc, &sk_inv, &affirmation_key.get_affine()?)
+            }
+            None => None,
+        };
+
+        let key_indices = match (mediator, key_index) {
+            // Either key index was given or its learnt since its a mediator
+            (Some((_, idx)), _) | (None, Some(idx)) => idx..idx + 1,
+            // Look in all possible encryptions
+            (None, None) => 0..leg_enc.eph_pk_enc_keys.len(),
+        };
+
+        // Since asset-id is decrypted first, decrypting the asset-id encryption successfully in a hidden
+        // asset id leg means the key is correct. Mediator entries exist only for hidden asset-id legs.
+        let amount_identifies_key = !leg_enc.is_asset_id_revealed();
+        let mut amount_not_in_range = None;
+        for idx in key_indices {
+            let (sender, receiver, asset_id, amount) = match leg_enc
+                .decrypt_given_key_with_limits_given_sk_inv(
+                    &sk_inv,
                     false,
                     idx,
                     enc_gen,
                     max_asset_id,
                     max_amount,
                 ) {
-                    break (idx, res);
+                Ok(decrypted) => decrypted,
+                Err(polymesh_dart_bp::Error::AssetIdNotInRange(max)) => {
+                    if mediator.is_some() {
+                        return Err(Error::AssetIdExceedsBound(max));
+                    }
+                    continue;
                 }
-                idx += 1;
-                if idx >= max_keys {
-                    return Err(Error::LegDecryptionError(
-                        "Failed to decrypt leg with provided key".to_string(),
-                    ));
+                Err(polymesh_dart_bp::Error::AmountNotInRange(max)) => {
+                    if amount_identifies_key {
+                        return Err(Error::AmountExceedsBound(max));
+                    } else {
+                        amount_not_in_range = Some(max);
+                        continue;
+                    }
                 }
-            }
-        };
-
-        let index = match (affirmation_key, leg_enc.mediators.as_ref()) {
-            (Some(affirmation_key), Some(mediators)) => {
-                let affirmation_key = affirmation_key.get_affine()?;
-                mediators
-                    .iter()
-                    .position(|m| m.find_key_index(&keys.secret.0.0, &affirmation_key).is_ok())
-            }
-            _ => None,
-        };
-        let leg_role = if let Some(key_index) = index {
-            LegRole::mediator(key_index as u8)
-        } else {
-            LegRole::auditor(key_index as u8)
-        };
-        Ok((
-            Leg {
-                sender: EncryptionPublicKey::from_affine(sender)?,
-                receiver: EncryptionPublicKey::from_affine(receiver)?,
-                asset_id, // TODO: Make it Option, need to change Leg then
-                amount,
-            },
-            leg_role,
-        ))
+                Err(e) => return Err(e.into()),
+            };
+            let leg_role = match mediator {
+                Some((med_idx, _)) => LegRole::mediator(med_idx as u8),
+                None => LegRole::auditor(idx as u8),
+            };
+            return Ok((
+                Leg {
+                    sender: EncryptionPublicKey::from_affine(sender)?,
+                    receiver: EncryptionPublicKey::from_affine(receiver)?,
+                    asset_id, // TODO: Make it Option, need to change Leg then
+                    amount,
+                },
+                leg_role,
+            ));
+        }
+        Err(match amount_not_in_range {
+            Some(max) => Error::NotAPartyOrAmountExceedsBound(max),
+            None => Error::NotAParty,
+        })
     }
 
     /// Try to decrypt the leg as either sender or receiver.
@@ -1659,14 +1641,40 @@ impl LegEncrypted {
     /// the discrete-log solver over the whole balance range on a garbage point.
     ///
     /// Auditors and mediators should use `try_decrypt_with_key` instead.
+    #[deprecated(
+        since = "1.1.0",
+        note = "use `try_decrypt_partial`, which reports errors and decrypts legs that hide the counterparty"
+    )]
     pub fn try_decrypt(&self, keys: &AccountKeys) -> Option<(Leg, LegRole)> {
-        let leg_enc = &self.decode().ok()?;
-        let pk_enc = keys.enc.public.get_affine().ok()?;
-        let role = match leg_enc.identify_role(&keys.enc.secret.0.0, pk_enc).ok()?? {
-            bp_leg::Role::Sender => LegRole::sender(),
-            bp_leg::Role::Receiver => LegRole::receiver(),
+        let (leg, role) = self.try_decrypt_partial(keys).ok()??;
+        Some((leg.try_into().ok()?, role))
+    }
+
+    /// Try to decrypt the leg as either sender or receiver, returning a [`DecryptedLeg`] where the
+    /// sender or receiver key is `None` when it is hidden from the decrypting party.
+    ///
+    /// The role is settled first with two scalar multiplications rather than by attempting one role
+    /// and falling back on its error: a wrong-role attempt on a leg with a revealed asset-id runs
+    /// the discrete-log solver over the whole balance range on a garbage point.
+    ///
+    /// Auditors and mediators should use `try_decrypt_with_key` instead. Returns `None` when `keys`
+    /// is neither the sender nor the receiver. Errors when the leg or `keys` cannot be decoded, or
+    /// when the leg fails to decrypt for the identified role.
+    pub fn try_decrypt_partial(
+        &self,
+        keys: &AccountKeys,
+    ) -> Result<Option<(DecryptedLeg, LegRole)>, Error> {
+        let leg_enc = &self.decode()?;
+        let pk_enc = keys.enc.public.get_affine()?;
+        let role = match leg_enc.identify_role(&keys.enc.secret.0.0, pk_enc)? {
+            Some(bp_leg::Role::Sender) => LegRole::sender(),
+            Some(bp_leg::Role::Receiver) => LegRole::receiver(),
+            None => return Ok(None),
         };
-        Some((Self::decrypt_decoded(leg_enc, role, keys).ok()?, role))
+        Ok(Some((
+            Self::decrypt_decoded_partial(leg_enc, role, keys)?,
+            role,
+        )))
     }
 
     /// Check if the given key corresponds to a party in this leg.
@@ -1751,48 +1759,84 @@ impl LegEncrypted {
     ///
     /// Senders/receivers should use `try_decrypt` instead.
     /// Auditors/mediators should use `try_decrypt_with_key` instead.
+    #[deprecated(
+        since = "1.1.0",
+        note = "use `decrypt_partial`, which decrypts legs that hide the counterparty"
+    )]
     pub fn decrypt(&self, role: LegRole, keys: &AccountKeys) -> Result<Leg, Error> {
-        Self::decrypt_decoded(&self.decode()?, role, keys)
+        Self::decrypt_decoded_partial(&self.decode()?, role, keys)?.try_into()
     }
 
+    /// Decrypt the leg using the provided role and account keys, returning a [`DecryptedLeg`]
+    /// where the sender or receiver key is `None` when hidden from the decrypting party.
+    ///
+    /// Only use this if the role is known.
+    /// Senders/receivers should use `try_decrypt_partial` instead.
+    /// Auditors/mediators should use `try_decrypt_with_key` instead.
+    pub fn decrypt_partial(
+        &self,
+        role: LegRole,
+        keys: &AccountKeys,
+    ) -> Result<DecryptedLeg, Error> {
+        Self::decrypt_decoded_partial(&self.decode()?, role, keys)
+    }
+
+    /// Errors with `LegDecryptionError` when the leg hides the counterparty from the sender or
+    /// receiver. `decrypt_decoded_partial` returns such a leg with the hidden key as `None`.
+    #[deprecated(
+        since = "1.1.0",
+        note = "use `decrypt_decoded_partial`, which decrypts legs that hide the counterparty"
+    )]
     pub fn decrypt_decoded(
         leg_enc: &bp_leg::LegEncryption<PallasA>,
         role: LegRole,
         keys: &AccountKeys,
     ) -> Result<Leg, Error> {
+        Self::decrypt_decoded_partial(leg_enc, role, keys)?.try_into()
+    }
+
+    /// Decrypts a decoded leg for `role`. The sender or receiver key is `None` when the leg hides
+    /// it from the decrypting receiver or sender.
+    pub fn decrypt_decoded_partial(
+        leg_enc: &bp_leg::LegEncryption<PallasA>,
+        role: LegRole,
+        keys: &AccountKeys,
+    ) -> Result<DecryptedLeg, Error> {
         let enc_gen = dart_gens().leg_asset_value_gen();
         let (sender, receiver, asset_id, amount) = match role {
             LegRole {
                 kind: LegRoleKind::Sender,
                 ..
             } => {
-                let (sender, receiver_opt, asset_id, amount) =
+                let (sender, receiver, asset_id, amount) =
                     leg_enc.decrypt_as_sender(&keys.enc.secret.0.0, enc_gen)?;
-                let receiver = receiver_opt.ok_or_else(|| {
-                    Error::LegDecryptionError("Sender cannot see receiver".to_string())
-                })?;
-                (sender, receiver, asset_id, amount)
+                (Some(sender), receiver, asset_id, amount)
             }
             LegRole {
                 kind: LegRoleKind::Receiver,
                 ..
             } => {
-                let (sender_opt, receiver, asset_id, amount) =
+                let (sender, receiver, asset_id, amount) =
                     leg_enc.decrypt_as_receiver(&keys.enc.secret.0.0, enc_gen)?;
-                let sender = sender_opt.ok_or_else(|| {
-                    Error::LegDecryptionError("Receiver cannot see sender".to_string())
-                })?;
-                (sender, receiver, asset_id, amount)
+                (sender, Some(receiver), asset_id, amount)
             }
             LegRole {
                 kind: LegRoleKind::Auditor,
                 index: Some(idx),
-            } => leg_enc.decrypt_given_key(&keys.enc.secret.0.0, false, idx as usize, enc_gen)?,
+            } => {
+                let (sender, receiver, asset_id, amount) = leg_enc.decrypt_given_key(
+                    &keys.enc.secret.0.0,
+                    false,
+                    idx as usize,
+                    enc_gen,
+                )?;
+                (Some(sender), Some(receiver), asset_id, amount)
+            }
             LegRole {
                 kind: LegRoleKind::Mediator,
                 index: Some(idx),
             } => {
-                match leg_enc.mediators.as_ref() {
+                let (sender, receiver, asset_id, amount) = match leg_enc.mediators.as_ref() {
                     Some(med_enc) => {
                         let med_enc = med_enc.get(idx as usize).ok_or_else(|| {
                             Error::LegDecryptionError(format!(
@@ -1826,7 +1870,8 @@ impl LegEncrypted {
                             )
                         })?
                     }
-                }
+                };
+                (Some(sender), Some(receiver), asset_id, amount)
             }
             _ => {
                 return Err(Error::LegDecryptionError(
@@ -1834,12 +1879,26 @@ impl LegEncrypted {
                 ));
             }
         };
-        Ok(Leg {
-            sender: EncryptionPublicKey::from_affine(sender)?,
-            receiver: EncryptionPublicKey::from_affine(receiver)?,
+        Ok(DecryptedLeg {
+            sender: sender.map(EncryptionPublicKey::from_affine).transpose()?,
+            receiver: receiver.map(EncryptionPublicKey::from_affine).transpose()?,
             asset_id,
             amount,
         })
+    }
+
+    /// `(mediator index, encryption key index)` of the mediator entry that encrypts
+    /// `affirmation_key` for `keys`, or `None` when `keys` is not a mediator of the leg.
+    pub fn find_mediator(
+        &self,
+        keys: &EncryptionKeyPair,
+        affirmation_key: &AccountPublicKey,
+    ) -> Result<Option<(usize, usize)>, Error> {
+        Ok(find_mediator_given_sk_inv(
+            &self.decode()?,
+            &*invert_secret_key(&keys.secret.0.0)?,
+            &affirmation_key.get_affine()?,
+        ))
     }
 }
 
@@ -1851,4 +1910,29 @@ impl MediatorEncryption {
     pub fn decode(&self) -> Result<bp_leg::MediatorEncryption<PallasA>, Error> {
         self.0.decode()
     }
+}
+
+/// `(mediator index, encryption key index)` of the mediator entry that encrypts `affirmation_key`
+/// for the encryption secret key `sk_inv^{-1}`.
+fn find_mediator_given_sk_inv(
+    leg_enc: &bp_leg::LegEncryption<PallasA>,
+    sk_inv: &PallasScalar,
+    affirmation_key: &PallasA,
+) -> Option<(usize, usize)> {
+    leg_enc
+        .mediators
+        .as_ref()?
+        .iter()
+        .enumerate()
+        .find_map(|(med_idx, m)| {
+            m.find_key_index_given_sk_inv(sk_inv, affirmation_key)
+                .ok()
+                .map(|key_idx| (med_idx, key_idx))
+        })
+}
+
+fn invert_secret_key(sk: &PallasScalar) -> Result<Zeroizing<PallasScalar>, Error> {
+    Ok(Zeroizing::new(
+        sk.inverse().ok_or(polymesh_dart_bp::Error::InvertingZero)?,
+    ))
 }

@@ -5,7 +5,7 @@ use codec::{Decode, DecodeWithMemTracking, Encode, MaxEncodedLen};
 use scale_info::TypeInfo;
 
 use ark_serialize::{CanonicalDeserialize, CanonicalSerialize};
-use ark_std::{string::String, vec::Vec};
+use ark_std::{Zero, string::String, vec::Vec};
 
 use bounded_collections::BoundedVec;
 use rand_core::{CryptoRng, RngCore};
@@ -124,6 +124,27 @@ impl EncryptionKeyPair {
             secret: EncryptionSecretKey(enc),
         })
     }
+
+    /// Checks that the secret key is non-zero, the public key is a valid point and the public key
+    /// equals `enc_key_gen * sk` for the `enc_key_gen` generator of `dart_gens()`.
+    pub fn check_consistency(&self) -> Result<(), Error> {
+        let inconsistent = |reason| Error::InconsistentKeyPair {
+            key: KeyPairKind::Encryption,
+            reason,
+        };
+        let sk = &self.secret.0.0;
+        if sk.is_zero() {
+            return Err(inconsistent(KeyPairInconsistency::ZeroSecret));
+        }
+        let pk = self
+            .public
+            .get_affine()
+            .map_err(|_| inconsistent(KeyPairInconsistency::InvalidPublicKey))?;
+        if pk != (dart_gens().enc_key_gen() * sk).into_affine() {
+            return Err(inconsistent(KeyPairInconsistency::Mismatch));
+        }
+        Ok(())
+    }
 }
 
 /// The account public key, which can be shared freely.
@@ -221,6 +242,27 @@ impl AccountKeyPair {
             public: AccountPublicKey::from_bp_key(account_pk)?,
             secret: AccountSecretKey(account),
         })
+    }
+
+    /// Checks that the secret key is non-zero, the public key is a valid point and the public key
+    /// equals `sig_key_gen * sk` for the `sig_key_gen` generator of `dart_gens()`.
+    pub fn check_consistency(&self) -> Result<(), Error> {
+        let inconsistent = |reason| Error::InconsistentKeyPair {
+            key: KeyPairKind::Account,
+            reason,
+        };
+        let sk = &self.secret.0.0;
+        if sk.is_zero() {
+            return Err(inconsistent(KeyPairInconsistency::ZeroSecret));
+        }
+        let pk = self
+            .public
+            .get_affine()
+            .map_err(|_| inconsistent(KeyPairInconsistency::InvalidPublicKey))?;
+        if pk != (dart_gens().sig_key_gen() * sk).into_affine() {
+            return Err(inconsistent(KeyPairInconsistency::Mismatch));
+        }
+        Ok(())
     }
 
     /// Derives commitment randomness from the account secret key, identity, asset ID, and counter.
@@ -340,11 +382,11 @@ pub struct AccountPublicKeys {
 pub struct MasterSeed(BPMasterSeed);
 
 impl MasterSeed {
-    /// From a `0x`-prefixed hex string, or else the string's raw bytes. Not a BIP-39 mnemonic.
+    /// From a `0x`- or `0X`-prefixed hex string, or else the string's raw bytes. Not a BIP-39 mnemonic.
     /// Rejects a seed shorter than `MIN_IKM_LEN` bytes.
     pub fn from_seed(seed: &str) -> Result<Self, Error> {
         // If the seed is a hex string, use it directly; otherwise, use its raw bytes.
-        let seed_bytes = match seed.strip_prefix("0x") {
+        let seed_bytes = match seed.strip_prefix("0x").or_else(|| seed.strip_prefix("0X")) {
             Some(hex_seed) => hex::decode(hex_seed).map_err(|_| Error::HexDecodeError)?,
             None => seed.as_bytes().to_vec(),
         };
@@ -426,6 +468,13 @@ impl AccountKeys {
             enc: self.enc.public,
             acct: self.acct.public,
         }
+    }
+
+    /// Checks the encryption key pair, then the account key pair, with
+    /// [`EncryptionKeyPair::check_consistency`] and [`AccountKeyPair::check_consistency`].
+    pub fn check_consistency(&self) -> Result<(), Error> {
+        self.enc.check_consistency()?;
+        self.acct.check_consistency()
     }
 }
 

@@ -116,6 +116,34 @@ pub(crate) fn rng_from_seed(seed: [u8; 32]) -> rand_chacha::ChaCha20Rng {
     rand_chacha::ChaCha20Rng::from_seed(seed)
 }
 
+/// `Send + Sync` with the `parallel` feature, otherwise implemented by every type.
+#[cfg(feature = "parallel")]
+pub trait MaybeSendSync: Send + Sync {}
+#[cfg(feature = "parallel")]
+impl<T: Send + Sync> MaybeSendSync for T {}
+
+/// `Send + Sync` with the `parallel` feature, otherwise implemented by every type.
+#[cfg(not(feature = "parallel"))]
+pub trait MaybeSendSync {}
+#[cfg(not(feature = "parallel"))]
+impl<T> MaybeSendSync for T {}
+
+/// Draws `count` ChaCha20Rngs from `rng`, each seeded with 32 fresh bytes, so items processed in
+/// parallel get independent streams and `rng` advances past them.
+#[cfg(feature = "host_proofs")]
+pub(crate) fn reseed_rngs<R: rand_core::RngCore + rand_core::CryptoRng>(
+    rng: &mut R,
+    count: usize,
+) -> Vec<rand_chacha::ChaCha20Rng> {
+    (0..count)
+        .map(|_| {
+            let mut seed = [0u8; 32];
+            rng.fill_bytes(&mut seed);
+            rng_from_seed(seed)
+        })
+        .collect()
+}
+
 /// Creates a ChaCha20Rng from a string seed by hashing it with Blake2s256.
 #[cfg(feature = "host_proofs")]
 pub(crate) fn rng_from_seed_str(seed: &str) -> rand_chacha::ChaCha20Rng {
@@ -1029,6 +1057,24 @@ mod tests {
             PallasA::try_from(&CompressedAffine::from(&point)).unwrap(),
             point
         );
+    }
+
+    #[test]
+    fn from_str_works() {
+        let mut rng = rand::thread_rng();
+        let pk = AccountKeys::rand(&mut rng).unwrap().public_keys().enc;
+        let hex = pk.to_string();
+        for s in [
+            hex.clone(),
+            format!("0x{hex}"),
+            format!("0X{hex}"),
+            format!("0X{}", hex.to_uppercase()),
+        ] {
+            assert_eq!(EncryptionPublicKey::from_str(&s).unwrap(), pk);
+        }
+
+        let settlement_ref: SettlementRef = format!("0X{}", "AB".repeat(32)).parse().unwrap();
+        assert_eq!(settlement_ref.0, [0xab; 32]);
     }
 
     #[test]
@@ -2592,6 +2638,96 @@ mod tests {
     }
 
     #[test]
+    fn failed_proof_restores_pending_state() {
+        let mut rng = rand_chacha::ChaCha20Rng::from_seed([11u8; 32]);
+        let mut account_tree =
+            ProverCurveTree::<ACCOUNT_TREE_L, ACCOUNT_TREE_M, AccountTreeConfig>::new(
+                ACCOUNT_TREE_HEIGHT,
+            )
+            .unwrap();
+        let keys = AccountKeys::rand(&mut rng).unwrap();
+        let ctx = b"failed_proof_restores_pending_state";
+        let (_, mut state) = AccountAssetRegistrationProof::<()>::new(
+            &mut rng,
+            &keys,
+            0,
+            0,
+            ctx,
+            account_tree.params(),
+            None,
+        )
+        .unwrap();
+        state.commit_pending_state().unwrap();
+
+        // The account commitment is not in the tree yet, so the proof fails after the state
+        // change.
+        assert!(
+            AssetMintingProof::<(), _>::new(&mut rng, &keys, ctx, &mut state, &account_tree, 10)
+                .is_err()
+        );
+        assert!(state.pending_state.is_none());
+
+        state.mint(5).unwrap();
+        let earlier_pending_state = state.pending_state.clone();
+        assert!(
+            AssetMintingProof::<(), _>::new(&mut rng, &keys, ctx, &mut state, &account_tree, 10)
+                .is_err()
+        );
+        assert_eq!(state.pending_state, earlier_pending_state);
+
+        account_tree
+            .insert(state.current_commitment().unwrap().as_leaf_value().unwrap())
+            .unwrap();
+        let balance = state.current_state.balance;
+        AssetMintingProof::<(), _>::new(&mut rng, &keys, ctx, &mut state, &account_tree, 10)
+            .unwrap();
+        assert_eq!(state.pending_state.unwrap().balance, balance + 10);
+    }
+
+    #[test]
+    fn failed_batched_topup_restores_pending_states() {
+        let mut rng = rand::rngs::StdRng::seed_from_u64(0);
+        let ctx = b"failed_batched_topup_restores_pending_states";
+        let mut fee_tree =
+            ProverCurveTree::<FEE_ACCOUNT_TREE_L, FEE_ACCOUNT_TREE_M, FeeAccountTreeConfig>::new(
+                FEE_ACCOUNT_TREE_HEIGHT,
+            )
+            .unwrap();
+        let keys: Vec<_> = (0..2)
+            .map(|_| AccountKeys::rand(&mut rng).unwrap())
+            .collect();
+        let states: Vec<_> = keys
+            .iter()
+            .map(|k| FeeAccountAssetState::new(&mut rng, &k.acct.public, 0, 1000).unwrap())
+            .collect();
+        // Only the first account is in the tree, so its topup proof succeeds and the second fails.
+        fee_tree
+            .insert(
+                states[0]
+                    .current_commitment()
+                    .unwrap()
+                    .as_leaf_value()
+                    .unwrap(),
+            )
+            .unwrap();
+        fee_tree.store_root().unwrap();
+
+        let mut topups: Vec<(&AccountKeyPair, Balance, FeeAccountAssetState)> = keys
+            .iter()
+            .zip(states)
+            .map(|(k, state)| (&k.acct, 500, state))
+            .collect();
+        assert!(
+            BatchedFeeAccountTopupProof::<()>::new(&mut rng, &mut topups, ctx, &fee_tree).is_err()
+        );
+        assert!(
+            topups
+                .iter()
+                .all(|(_, _, state)| state.pending_state.is_none())
+        );
+    }
+
+    #[test]
     fn derived_account_keys_register() {
         let mut rng = rand::thread_rng();
         let identity = b"test-identity";
@@ -2604,6 +2740,47 @@ mod tests {
                 .derive_account_keys("seed/0")
                 .unwrap(),
         ];
+
+        for k in &keys {
+            k.check_consistency().unwrap();
+        }
+        let mut swapped = keys[0].clone();
+        swapped.enc.public = keys[1].enc.public;
+        assert!(matches!(
+            swapped.check_consistency(),
+            Err(Error::InconsistentKeyPair {
+                key: KeyPairKind::Encryption,
+                reason: KeyPairInconsistency::Mismatch
+            })
+        ));
+        let mut swapped = keys[0].clone();
+        swapped.acct.public = keys[1].acct.public;
+        assert!(matches!(
+            swapped.check_consistency(),
+            Err(Error::InconsistentKeyPair {
+                key: KeyPairKind::Account,
+                reason: KeyPairInconsistency::Mismatch
+            })
+        ));
+        let mut zero = keys[0].clone();
+        zero.acct.secret = AccountSecretKey::default();
+        zero.acct.public = AccountPublicKey::from_affine(PallasA::zero()).unwrap();
+        assert!(matches!(
+            zero.check_consistency(),
+            Err(Error::InconsistentKeyPair {
+                key: KeyPairKind::Account,
+                reason: KeyPairInconsistency::ZeroSecret
+            })
+        ));
+        let mut invalid = keys[0].clone();
+        invalid.enc.public = EncryptionPublicKey::from_str(&"ff".repeat(32)).unwrap();
+        assert!(matches!(
+            invalid.check_consistency(),
+            Err(Error::InconsistentKeyPair {
+                key: KeyPairKind::Encryption,
+                reason: KeyPairInconsistency::InvalidPublicKey
+            })
+        ));
 
         for k in keys {
             let proof = AccountRegistrationProof::<()>::new(&mut rng, &[k], identity).unwrap();

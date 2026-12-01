@@ -5,7 +5,7 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use ark_ec::short_weierstrass::Affine;
-use ark_std::format;
+use ark_std::string::ToString;
 use ark_std::vec::Vec;
 use bulletproofs::r1cs::{ConstraintSystem as _, VerificationTuple};
 use curve_tree_relations::curve_tree::Root;
@@ -38,6 +38,14 @@ type BPFeeAccountStateCommitment = bp_fee_account::FeeAccountStateCommitment<Pal
 /// Snapshot the nullifier before generating batch proofs and reuse that state for payment.
 pub fn relayer_batch_proof_context(nullifier: &FeeAccountStateNullifier) -> Vec<u8> {
     (b"polymesh/dart/submission/v1".as_slice(), 1u8, nullifier).encode()
+}
+
+/// Canonical submission context for proofs bound to the account that submits a batch without a
+/// relayer, such as an instant or batched settlement. The runtime passes the signer's
+/// `AccountId32`, which encodes as its 32 raw bytes, so clients must pass an `AccountId32` or
+/// `[u8; 32]`.
+pub fn non_relayer_batch_proof_context<AccountId: Encode>(account: &AccountId) -> Vec<u8> {
+    (b"polymesh/dart/submission/v1".as_slice(), 2u8, account).encode()
 }
 
 #[derive(Clone, Debug, Encode, Decode, DecodeWithMemTracking, TypeInfo, PartialEq, Eq)]
@@ -274,7 +282,14 @@ impl FeeAccountAssetStateChange {
 #[derive(Clone, Debug, Encode, Decode, DecodeWithMemTracking)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub struct FeeAccountAssetState {
+    /// State whose commitment is the account's latest leaf in the curve tree. Every new proof
+    /// spends this state.
     pub current_state: FeeAccountState,
+    /// State after the last state change, awaiting the result of the transaction carrying its
+    /// proof. A state change sets it and a new one replaces it. A proof constructor that errors
+    /// restores the value it had before the call, except after `init` of a host split protocol. `commit_pending_state` makes it
+    /// `current_state` once the chain accepts the transaction; set it to `None` if the chain
+    /// rejects it.
     pub pending_state: Option<FeeAccountState>,
 }
 
@@ -360,6 +375,24 @@ impl FeeAccountAssetState {
         amount: Balance,
     ) -> Result<FeeAccountAssetStateChange, Error> {
         self.state_change(|state| Ok(state.get_state_for_payment(amount)?))
+    }
+
+    /// Runs `f` and, if it errors, restores `pending_state` to its value before the call. In a host
+    /// split protocol only `init` does this itself. `finish` does not take the account state, so a
+    /// failed device step or `finish` leaves `pending_state` set unless the caller wraps everything
+    /// from `init` to `finish` in this method, which needs a synchronous device step. Otherwise the
+    /// caller saves `pending_state` before `init` and restores it on failure. The protocols have no
+    /// abort method.
+    pub fn rollback_pending_state_on_error<T>(
+        &mut self,
+        f: impl FnOnce(&mut Self) -> Result<T, Error>,
+    ) -> Result<T, Error> {
+        let pending_state = self.pending_state.clone();
+        let result = f(self);
+        if result.is_err() {
+            self.pending_state = pending_state;
+        }
+        result
     }
 
     pub fn commit_pending_state(&mut self) -> Result<bool, Error> {
@@ -460,84 +493,38 @@ pub struct BatchedFeeAccountRegistrationProof<T: DartLimits = ()> {
 
 impl<T: DartLimits> BatchedFeeAccountRegistrationProof<T> {
     /// Generate a new batched fee account registration proof.
-    #[cfg(feature = "parallel")]
-    pub fn new<R: RngCore + CryptoRng + Send + Sync + Clone>(
-        rng: &mut R,
-        registrations: &[(&AccountKeyPair, AssetId, Balance)],
-        identity: &[u8],
-    ) -> Result<(Self, Vec<FeeAccountAssetState>), Error> {
-        // Generate random seeds for each proof generation.
-        let seeds = (0..registrations.len())
-            .map(|_| {
-                let mut seed = [0u8; 32];
-                rng.fill_bytes(&mut seed);
-                seed
-            })
-            .collect::<Vec<_>>();
-
-        let proofs_and_states = registrations
-            .into_par_iter()
-            .zip(seeds)
-            .map(|((account, asset_id, balance), seed)| {
-                let mut rng = rng_from_seed(seed);
-                FeeAccountRegistrationProof::new(&mut rng, account, *asset_id, *balance, identity)
-            })
-            .collect::<Result<Vec<_>, Error>>()?;
-
-        let mut proofs = BoundedVec::with_bounded_capacity(registrations.len());
-        let mut states = Vec::with_capacity(registrations.len());
-
-        for (proof, state) in proofs_and_states {
-            proofs
-                .try_push(proof)
-                .map_err(|_| Error::TooManyBatchedProofs)?;
-            states.push(state);
-        }
-
-        Ok((Self { proofs }, states))
-    }
-
-    /// Generate a new batched fee account registration proof.
-    #[cfg(not(feature = "parallel"))]
     pub fn new<R: RngCore + CryptoRng>(
         rng: &mut R,
         registrations: &[(&AccountKeyPair, AssetId, Balance)],
         identity: &[u8],
     ) -> Result<(Self, Vec<FeeAccountAssetState>), Error> {
-        let mut proofs = BoundedVec::with_bounded_capacity(registrations.len());
-        let mut states = Vec::with_capacity(registrations.len());
+        let proof_rngs = reseed_rngs(rng, registrations.len());
 
-        for (account, asset_id, balance) in registrations {
-            let mut seed = [0u8; 32];
-            rng.fill_bytes(&mut seed);
-            let mut rng = rng_from_seed(seed);
-            let (proof, state) =
-                FeeAccountRegistrationProof::new(&mut rng, account, *asset_id, *balance, identity)?;
-            proofs
-                .try_push(proof)
-                .map_err(|_| Error::TooManyAccountAssetRegProofs)?;
-            states.push(state);
-        }
+        #[cfg(feature = "parallel")]
+        let registrations = registrations.par_iter().zip(proof_rngs);
+        #[cfg(not(feature = "parallel"))]
+        let registrations = registrations.iter().zip(proof_rngs);
 
+        let (proofs, states): (Vec<_>, Vec<_>) = registrations
+            .map(|((account, asset_id, balance), mut rng)| {
+                FeeAccountRegistrationProof::new(&mut rng, account, *asset_id, *balance, identity)
+            })
+            .collect::<Result<Vec<_>, Error>>()?
+            .into_iter()
+            .unzip();
+
+        let proofs = proofs.try_into().map_err(|_| Error::TooManyBatchedProofs)?;
         Ok((Self { proofs }, states))
     }
 
     /// Verify the batched fee account registration proofs.
-    #[cfg(feature = "parallel")]
     pub fn verify(&self, identity: &[u8]) -> Result<(), Error> {
-        self.proofs
-            .par_iter()
-            .try_for_each(|proof| proof.verify(identity))?;
-        Ok(())
-    }
+        #[cfg(feature = "parallel")]
+        let proofs = self.proofs.par_iter();
+        #[cfg(not(feature = "parallel"))]
+        let mut proofs = self.proofs.iter();
 
-    /// Verify the batched fee account registration proofs.
-    #[cfg(not(feature = "parallel"))]
-    pub fn verify(&self, identity: &[u8]) -> Result<(), Error> {
-        for proof in &self.proofs {
-            proof.verify(identity)?;
-        }
-        Ok(())
+        proofs.try_for_each(|proof| proof.verify(identity))
     }
 
     /// Get the number of proofs in the batch.
@@ -597,25 +584,27 @@ impl<
         ctx: &[u8],
         tree_lookup: &impl CurveTreeLookup<FEE_ACCOUNT_TREE_L, FEE_ACCOUNT_TREE_M, C>,
     ) -> Result<Self, Error> {
-        let (protocol, device_request) = FeeTopupHostProtocol::<C>::init(
-            rng,
-            &key.public,
-            account_state,
-            amount,
-            ctx,
-            tree_lookup,
-        )?;
+        account_state.rollback_pending_state_on_error(|account_state| {
+            let (protocol, device_request) = FeeTopupHostProtocol::<C>::init(
+                rng,
+                &key.public,
+                account_state,
+                amount,
+                ctx,
+                tree_lookup,
+            )?;
 
-        let device_response = create_fee_account_auth_proof(
-            rng,
-            &key.into(),
-            &device_request,
-            &DeviceGenerators::from_dart_gens()?,
-        )?;
+            let device_response = create_fee_account_auth_proof(
+                rng,
+                &key.into(),
+                &device_request,
+                &DeviceGenerators::from_dart_gens()?,
+            )?;
 
-        let proof = protocol.finish(rng, &device_response, tree_lookup.params())?;
+            let proof = protocol.finish(rng, &device_response, tree_lookup.params())?;
 
-        Ok(proof)
+            Ok(proof)
+        })
     }
 
     /// Verifies the topup proof against the provided public key, asset ID, amount, and account state commitment.
@@ -727,97 +716,42 @@ impl<
 > BatchedFeeAccountTopupProof<T, C>
 {
     /// Generate a new batched fee account topups proof.
-    #[cfg(feature = "parallel")]
-    pub fn new<R: RngCore + CryptoRng + Send + Sync + Clone>(
-        rng: &mut R,
-        topups: &mut [(&AccountKeyPair, Balance, FeeAccountAssetState)],
-        ctx: &[u8],
-        tree_lookup: impl CurveTreeLookup<FEE_ACCOUNT_TREE_L, FEE_ACCOUNT_TREE_M, C> + Send + Sync,
-    ) -> Result<Self, Error> {
-        // Generate random seeds for each proof generation.
-        let seeds = (0..topups.len())
-            .map(|_| {
-                let mut seed = [0u8; 32];
-                rng.fill_bytes(&mut seed);
-                seed
-            })
-            .collect::<Vec<_>>();
-
-        let root_block = tree_lookup.get_block_number()?;
-
-        let proofs_vec = topups
-            .par_iter_mut()
-            .zip(seeds)
-            .map(|((key, amount, account_state), seed)| {
-                let mut rng = rng_from_seed(seed);
-                FeeAccountTopupProof::new(&mut rng, key, account_state, *amount, ctx, &tree_lookup)
-            })
-            .collect::<Result<Vec<_>, Error>>()?;
-
-        let mut proofs = BoundedVec::with_bounded_capacity(topups.len());
-        for proof in proofs_vec {
-            proofs
-                .try_push(proof)
-                .map_err(|_| Error::TooManyBatchedProofs)?;
-        }
-
-        Ok(Self {
-            root_block: try_block_number(root_block)?,
-            proofs,
-        })
-    }
-
-    /// Generate a new batched fee account topups proof.
-    #[cfg(not(feature = "parallel"))]
     pub fn new<R: RngCore + CryptoRng>(
         rng: &mut R,
         topups: &mut [(&AccountKeyPair, Balance, FeeAccountAssetState)],
         ctx: &[u8],
-        tree_lookup: &impl CurveTreeLookup<FEE_ACCOUNT_TREE_L, FEE_ACCOUNT_TREE_M, C>,
+        tree_lookup: impl CurveTreeLookup<FEE_ACCOUNT_TREE_L, FEE_ACCOUNT_TREE_M, C> + MaybeSendSync,
     ) -> Result<Self, Error> {
-        let root_block = tree_lookup.get_block_number()?;
+        Self::rollback_pending_states_on_error(topups, |topups| {
+            let root_block = tree_lookup.get_block_number()?;
+            let proof_rngs = reseed_rngs(rng, topups.len());
 
-        let mut proofs = BoundedVec::with_bounded_capacity(topups.len());
-        for (key, amount, account_state) in topups.iter_mut() {
-            let proof =
-                FeeAccountTopupProof::new(rng, key, account_state, *amount, ctx, tree_lookup)?;
-            proofs
-                .try_push(proof)
-                .map_err(|_| Error::TooManyBatchedProofs)?;
-        }
-        Ok(Self {
-            root_block: try_block_number(root_block)?,
-            proofs,
+            #[cfg(feature = "parallel")]
+            let topups = topups.par_iter_mut().zip(proof_rngs);
+            #[cfg(not(feature = "parallel"))]
+            let topups = topups.iter_mut().zip(proof_rngs);
+
+            let proofs = topups
+                .map(|((key, amount, account_state), mut rng)| {
+                    FeeAccountTopupProof::new(
+                        &mut rng,
+                        key,
+                        account_state,
+                        *amount,
+                        ctx,
+                        &tree_lookup,
+                    )
+                })
+                .collect::<Result<Vec<_>, Error>>()?;
+
+            Ok(Self {
+                root_block: try_block_number(root_block)?,
+                proofs: proofs.try_into().map_err(|_| Error::TooManyBatchedProofs)?,
+            })
         })
     }
 
     /// Verify the batched fee account topup proofs.
-    #[cfg(feature = "parallel")]
-    pub fn verify<R: RngCore + CryptoRng + Send + Sync + Clone>(
-        &self,
-        rng: &mut R,
-        ctx: &[u8],
-        tree_roots: &(
-             impl ValidateCurveTreeRoot<FEE_ACCOUNT_TREE_L, FEE_ACCOUNT_TREE_M, C> + Send + Sync
-         ),
-    ) -> Result<(), Error> {
-        // Get the curve tree root.
-        let root = tree_roots
-            .get_block_root(self.root_block.into())
-            .ok_or_else(|| {
-                log::error!("Invalid root for fee account topup proof");
-                Error::CurveTreeRootNotFound
-            })?;
-        let root = root.root_node()?;
-        // NOTE: This could single pair of RMC if allowed to pass the pair in proof.verify
-        self.proofs
-            .par_iter()
-            .try_for_each_init(|| rng.clone(), |rng, proof| proof.verify(rng, ctx, &root))?;
-        Ok(())
-    }
-
-    /// Verify the batched fee account topup proofs.
-    #[cfg(not(feature = "parallel"))]
     pub fn verify<R: RngCore + CryptoRng>(
         &self,
         rng: &mut R,
@@ -832,73 +766,20 @@ impl<
                 Error::CurveTreeRootNotFound
             })?;
         let root = root.root_node()?;
-        for proof in &self.proofs {
-            proof.verify(rng, ctx, &root)?;
-        }
-        Ok(())
+        let proof_rngs = reseed_rngs(rng, self.proofs.len());
+
+        #[cfg(feature = "parallel")]
+        let proofs = self.proofs.par_iter().zip(proof_rngs);
+        #[cfg(not(feature = "parallel"))]
+        let proofs = self.proofs.iter().zip(proof_rngs);
+
+        // NOTE: This could single pair of RMC if allowed to pass the pair in proof.verify
+        proofs
+            .map(|(proof, mut proof_rng)| proof.verify(&mut proof_rng, ctx, &root))
+            .collect()
     }
 
     /// Verify the batched fee account topup proofs.
-    #[cfg(feature = "parallel")]
-    pub fn batched_verify<R: RngCore + CryptoRng + Send + Sync + Clone>(
-        &self,
-        rng: &mut R,
-        ctx: &[u8],
-        tree_roots: &(
-             impl ValidateCurveTreeRoot<FEE_ACCOUNT_TREE_L, FEE_ACCOUNT_TREE_M, C> + Send + Sync
-         ),
-    ) -> Result<(), Error> {
-        let batch_size = self.proofs.len();
-        if batch_size < 2 {
-            return self.verify(rng, ctx, tree_roots);
-        }
-
-        // Get the curve tree root.
-        let root = tree_roots
-            .get_block_root(self.root_block.into())
-            .ok_or_else(|| {
-                log::error!("Invalid root for fee account topup proof");
-                Error::CurveTreeRootNotFound
-            })?;
-        let root = root.root_node()?;
-
-        let tuples = self
-            .proofs
-            .par_iter()
-            .map_init(
-                || rng.clone(),
-                |rng, proof| {
-                    let guard = RandomizedMultCheckerGuard::new_using_rng(rng);
-                    guard.with_err(Error::RMCVerifyError, |rmc| {
-                        proof.batched_verify(rng, ctx, &root, Some(rmc))
-                    })
-                },
-            )
-            .collect::<Result<Vec<_>, Error>>()?;
-
-        let mut even_tuples = Vec::with_capacity(batch_size);
-        let mut odd_tuples = Vec::with_capacity(batch_size);
-        for (even, odd) in tuples {
-            even_tuples.push(even);
-            odd_tuples.push(odd);
-        }
-
-        let params = C::parameters();
-        batch_verify_bp_with_rng(
-            even_tuples,
-            odd_tuples,
-            params.even_parameters.pc_gens(),
-            params.odd_parameters.pc_gens(),
-            params.even_parameters.bp_gens(),
-            params.odd_parameters.bp_gens(),
-            rng,
-        )?;
-
-        Ok(())
-    }
-
-    /// Verify the batched fee account topup proofs.
-    #[cfg(not(feature = "parallel"))]
     pub fn batched_verify<R: RngCore + CryptoRng>(
         &self,
         rng: &mut R,
@@ -919,18 +800,31 @@ impl<
             })?;
         let root = root.root_node()?;
 
-        let mut even_tuples = Vec::with_capacity(batch_size);
-        let mut odd_tuples = Vec::with_capacity(batch_size);
+        #[cfg(feature = "parallel")]
+        let tuples = self
+            .proofs
+            .par_iter()
+            .zip(reseed_rngs(rng, batch_size))
+            .map(|(proof, mut proof_rng)| {
+                let guard = RandomizedMultCheckerGuard::new_using_rng(&mut proof_rng);
+                guard.with_err(Error::RMCVerifyError, |rmc| {
+                    proof.batched_verify(&mut proof_rng, ctx, &root, Some(rmc))
+                })
+            })
+            .collect::<Result<Vec<_>, Error>>()?;
 
-        let guard = RandomizedMultCheckerGuard::new_using_rng(rng);
-        guard.with_err(Error::RMCVerifyError, |rmc| {
-            for proof in &self.proofs {
-                let (even, odd) = proof.batched_verify(rng, ctx, &root, Some(rmc))?;
-                even_tuples.push(even);
-                odd_tuples.push(odd);
-            }
-            Ok(())
-        })?;
+        #[cfg(not(feature = "parallel"))]
+        let tuples = {
+            let guard = RandomizedMultCheckerGuard::new_using_rng(rng);
+            guard.with_err(Error::RMCVerifyError, |rmc| {
+                self.proofs
+                    .iter()
+                    .map(|proof| proof.batched_verify(rng, ctx, &root, Some(rmc)))
+                    .collect::<Result<Vec<_>, Error>>()
+            })?
+        };
+
+        let (even_tuples, odd_tuples): (Vec<_>, Vec<_>) = tuples.into_iter().unzip();
 
         let params = C::parameters();
         batch_verify_bp_with_rng(
@@ -960,6 +854,25 @@ impl<
             }
         }
         total
+    }
+
+    /// Runs `f` and, if it errors, restores the `pending_state` of every state in `topups` to its
+    /// value before the call.
+    fn rollback_pending_states_on_error<U>(
+        topups: &mut [(&AccountKeyPair, Balance, FeeAccountAssetState)],
+        f: impl FnOnce(&mut [(&AccountKeyPair, Balance, FeeAccountAssetState)]) -> Result<U, Error>,
+    ) -> Result<U, Error> {
+        let pending_states = topups
+            .iter()
+            .map(|(_, _, state)| state.pending_state.clone())
+            .collect::<Vec<_>>();
+        let result = f(topups);
+        if result.is_err() {
+            for ((_, _, state), pending_state) in topups.iter_mut().zip(pending_states) {
+                state.pending_state = pending_state;
+            }
+        }
+        result
     }
 }
 
@@ -1077,23 +990,25 @@ impl<
         amount: Balance,
         tree_lookup: impl CurveTreeLookup<FEE_ACCOUNT_TREE_L, FEE_ACCOUNT_TREE_M, C>,
     ) -> Result<Self, Error> {
-        let root_block = tree_lookup.get_block_number()?;
+        account_state.rollback_pending_state_on_error(|account_state| {
+            let root_block = tree_lookup.get_block_number()?;
 
-        let (protocol, device_request) =
-            FeePaymentHostProtocol::<C>::init(rng, account_state, amount, ctx, &tree_lookup)?;
+            let (protocol, device_request) =
+                FeePaymentHostProtocol::<C>::init(rng, account_state, amount, ctx, &tree_lookup)?;
 
-        let tree_params = tree_lookup.params();
-        let device_response = create_fee_payment_auth_proof(
-            rng,
-            &key.into(),
-            &device_request,
-            &DeviceGenerators::from_host_given_pc_gens(
-                tree_params.even_parameters.sl_params.pc_gens(),
-            ),
-        )?;
+            let tree_params = tree_lookup.params();
+            let device_response = create_fee_payment_auth_proof(
+                rng,
+                &key.into(),
+                &device_request,
+                &DeviceGenerators::from_host_given_pc_gens(
+                    tree_params.even_parameters.sl_params.pc_gens(),
+                ),
+            )?;
 
-        let proof = protocol.finish(rng, &device_response, root_block, tree_params)?;
-        Ok(proof)
+            let proof = protocol.finish(rng, &device_response, root_block, tree_params)?;
+            Ok(proof)
+        })
     }
 
     pub fn verify<R: RngCore + CryptoRng>(
@@ -1251,6 +1166,20 @@ mod tests {
     use rand_core::SeedableRng;
 
     #[test]
+    fn batch_proof_context_encoding() {
+        let nullifier =
+            FeeAccountStateNullifier(CompressedAffine::from_str(&"07".repeat(32)).unwrap());
+        assert_eq!(
+            hex::encode(relayer_batch_proof_context(&nullifier)),
+            "6c706f6c796d6573682f646172742f7375626d697373696f6e2f7631010707070707070707070707070707070707070707070707070707070707070707"
+        );
+        assert_eq!(
+            hex::encode(non_relayer_batch_proof_context(&[9u8; 32])),
+            "6c706f6c796d6573682f646172742f7375626d697373696f6e2f7631020909090909090909090909090909090909090909090909090909090909090909"
+        );
+    }
+
+    #[test]
     fn fee_payment_encoded_size_by_tree_height() {
         let mut rng = rand_chacha::ChaCha20Rng::from_seed([42; 32]);
         let keys = AccountKeys::rand(&mut rng).unwrap();
@@ -1374,19 +1303,21 @@ impl<
         amount: Balance,
         tree_lookup: impl CurveTreeLookup<FEE_ACCOUNT_TREE_L, FEE_ACCOUNT_TREE_M, C>,
     ) -> Result<Self, Error> {
-        let label = if identity.is_none() {
-            FEE_PAYMENT_BATCH_BROADCAST_CTX
-        } else {
-            FEE_PAYMENT_BATCH_CTX
-        };
-        let ctx = batched_proofs.ctx(label, identity);
-        let fee_payment =
-            FeeAccountPaymentProof::new(rng, key, &ctx.0, account_state, amount, tree_lookup)?;
+        account_state.rollback_pending_state_on_error(|account_state| {
+            let label = if identity.is_none() {
+                FEE_PAYMENT_BATCH_BROADCAST_CTX
+            } else {
+                FEE_PAYMENT_BATCH_CTX
+            };
+            let ctx = batched_proofs.ctx(label, identity);
+            let fee_payment =
+                FeeAccountPaymentProof::new(rng, key, &ctx.0, account_state, amount, tree_lookup)?;
 
-        Ok(Self {
-            fee_payment,
-            batched_proofs,
-            is_broadcast: identity.is_none(),
+            Ok(Self {
+                fee_payment,
+                batched_proofs,
+                is_broadcast: identity.is_none(),
+            })
         })
     }
 
@@ -1398,9 +1329,9 @@ impl<
         tree_roots: impl ValidateCurveTreeRoot<FEE_ACCOUNT_TREE_L, FEE_ACCOUNT_TREE_M, C>,
     ) -> Result<(), Error> {
         if self.is_broadcast != identity.is_none() {
-            return Err(Error::CryptoError(format!(
-                "is_broadcast does not match identity presence"
-            )));
+            return Err(Error::CryptoError(
+                "is_broadcast does not match identity presence".to_string(),
+            ));
         }
         let ctx = self.fee_payment_ctx(identity);
         self.fee_payment.verify(rng, &ctx.0, tree_roots)

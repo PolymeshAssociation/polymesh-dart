@@ -70,7 +70,7 @@ fn test_sender_affirmation_verify() {
 
     let leg_enc = settlement.legs[0].leg_enc().clone();
     let _ = leg_enc
-        .decrypt(LegRole::sender(), &issuer_acct.keys())
+        .decrypt_partial(LegRole::sender(), &issuer_acct.keys())
         .unwrap();
     let mut issuer_asset_state = issuer_acct.get_account_asset_state(asset_id).unwrap();
 

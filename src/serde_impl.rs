@@ -1,4 +1,5 @@
 pub mod human_hex {
+    use crate::strip_hex_prefix;
     use bounded_collections::{BoundedVec, Get};
     use serde::{de, ser};
     use std::fmt;
@@ -85,8 +86,7 @@ pub mod human_hex {
                         E: de::Error,
                     {
                         let mut bytes = [0u8; N];
-                        let off = if s.starts_with("0x") { 2 } else { 0 };
-                        hex::decode_to_slice(&s[off..], &mut bytes)
+                        hex::decode_to_slice(strip_hex_prefix(s), &mut bytes)
                             .map_err(|e| de::Error::custom(e))?;
                         Ok(bytes)
                     }
@@ -118,8 +118,7 @@ pub mod human_hex {
                     where
                         E: de::Error,
                     {
-                        let off = if s.starts_with("0x") { 2 } else { 0 };
-                        hex::decode(&s[off..]).map_err(|e| de::Error::custom(e))
+                        hex::decode(strip_hex_prefix(s)).map_err(|e| de::Error::custom(e))
                     }
                 }
 
@@ -149,8 +148,7 @@ pub mod human_hex {
                     where
                         E: de::Error,
                     {
-                        let off = if s.starts_with("0x") { 2 } else { 0 };
-                        hex::decode(&s[off..]).map_err(|e| de::Error::custom(e))
+                        hex::decode(strip_hex_prefix(s)).map_err(|e| de::Error::custom(e))
                     }
                 }
 

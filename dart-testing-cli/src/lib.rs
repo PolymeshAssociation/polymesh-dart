@@ -1104,7 +1104,7 @@ impl DartTestingDb {
     }
 
     // Settlement operations
-    pub fn create_settlement_verify_proof<R: RngCore + CryptoRng + Send + Sync + Clone>(
+    pub fn create_settlement_verify_proof<R: RngCore + CryptoRng>(
         &mut self,
         rng: &mut R,
         settlement: SettlementProof<()>,
@@ -1197,7 +1197,7 @@ impl DartTestingDb {
             LegRole::sender(),
             proof_action,
             |account_keys, leg_ref, leg_enc, leg, account_state, account_tree, rng| {
-                if leg.asset_id() != asset_id || leg.amount() != amount {
+                if leg.asset_id != asset_id || leg.amount != amount {
                     return Err(anyhow!("Leg details don't match provided asset_id/amount"));
                 }
 
@@ -1269,7 +1269,7 @@ impl DartTestingDb {
                     &account_keys,
                     &leg_ref,
                     &leg_enc,
-                    leg.amount(),
+                    leg.amount,
                     account_state,
                     account_tree,
                 )?)
@@ -1324,7 +1324,7 @@ impl DartTestingDb {
             LegRole::sender(),
             proof_action,
             |account_keys, leg_ref, leg_enc, leg, account_state, account_tree, rng| {
-                let amount = leg.amount();
+                let amount = leg.amount;
                 // Create sender reversal proof
                 Ok(SenderRevertAffirmationProof::<()>::new(
                     rng,
@@ -1391,7 +1391,7 @@ impl DartTestingDb {
             LegRole::receiver(),
             proof_action,
             |account_keys, leg_ref, leg_enc, leg, asset_state, account_tree, rng| {
-                if leg.asset_id() != asset_id || leg.amount() != amount {
+                if leg.asset_id != asset_id || leg.amount != amount {
                     return Err(anyhow!("Leg details don't match provided asset_id/amount"));
                 }
 
@@ -1465,7 +1465,7 @@ impl DartTestingDb {
             proof
         } else {
             // Decrypt leg
-            let _leg = encrypted_leg.decrypt(LegRole::mediator(0), &account_keys)?;
+            let _leg = encrypted_leg.decrypt_partial(LegRole::mediator(0), &account_keys)?;
 
             // Create mediator affirmation proof
             MediatorAffirmationProof::<()>::new(rng, &leg_ref, &med_enc, &account_keys, 0, accept)?
@@ -1552,7 +1552,7 @@ impl DartTestingDb {
                     rng,
                     &account_keys,
                     &leg_ref,
-                    leg.amount(),
+                    leg.amount,
                     &leg_enc,
                     asset_state,
                     account_tree,
@@ -1865,7 +1865,7 @@ impl DartTestingDb {
             &AccountKeys,
             LegRef,
             &LegEncrypted,
-            &Leg,
+            &DecryptedLeg,
             &mut AccountAssetState,
             &AccountCurveTree,
             &mut R,
@@ -1879,8 +1879,8 @@ impl DartTestingDb {
 
         // Get settlement leg
         let (encrypted_leg, leg_ref) = self.get_encrypted_leg(settlement_id, leg_index)?;
-        let leg = encrypted_leg.decrypt(role, &account_keys)?;
-        let asset_id = leg.asset_id();
+        let leg = encrypted_leg.decrypt_partial(role, &account_keys)?;
+        let asset_id = leg.asset_id;
 
         // Get and update account asset state
         let mut asset_state = self.get_account_asset_state(&account_info, asset_id)?;
