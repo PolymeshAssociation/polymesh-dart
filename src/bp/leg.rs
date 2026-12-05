@@ -1660,6 +1660,10 @@ impl LegEncrypted {
     /// Auditors and mediators should use `try_decrypt_with_key` instead. Returns `None` when `keys`
     /// is neither the sender nor the receiver. Errors when the leg or `keys` cannot be decoded, or
     /// when the leg fails to decrypt for the identified role.
+    ///
+    /// When `keys` is both the sender and the receiver, the role is [`LegRole::sender`] and both
+    /// `sender` and `receiver` of the returned leg are `keys`' encryption public key, whatever the
+    /// leg's visibility.
     pub fn try_decrypt_partial(
         &self,
         keys: &AccountKeys,
@@ -1667,7 +1671,7 @@ impl LegEncrypted {
         let leg_enc = &self.decode()?;
         let pk_enc = keys.enc.public.get_affine()?;
         let role = match leg_enc.identify_role(&keys.enc.secret.0.0, pk_enc)? {
-            Some(bp_leg::Role::Sender) => LegRole::sender(),
+            Some(bp_leg::Role::Sender | bp_leg::Role::Both) => LegRole::sender(),
             Some(bp_leg::Role::Receiver) => LegRole::receiver(),
             None => return Ok(None),
         };
@@ -1677,7 +1681,8 @@ impl LegEncrypted {
         )))
     }
 
-    /// Check if the given key corresponds to a party in this leg.
+    /// Check if the given key corresponds to a party in this leg. A key that is both the sender and
+    /// the receiver is reported as [`LegRole::sender`].
     ///
     /// Investors should:
     /// - Set `is_investor` to `true`.
@@ -1705,7 +1710,9 @@ impl LegEncrypted {
         if is_investor {
             let pk_enc = key.public.get_affine()?;
             match leg_enc.identify_role(&key.secret.0.0, pk_enc)? {
-                Some(bp_leg::Role::Sender) => return Ok(Some(LegRole::sender())),
+                Some(bp_leg::Role::Sender | bp_leg::Role::Both) => {
+                    return Ok(Some(LegRole::sender()));
+                }
                 Some(bp_leg::Role::Receiver) => return Ok(Some(LegRole::receiver())),
                 None => {}
             }
@@ -1796,7 +1803,8 @@ impl LegEncrypted {
     }
 
     /// Decrypts a decoded leg for `role`. The sender or receiver key is `None` when the leg hides
-    /// it from the decrypting receiver or sender.
+    /// it from the decrypting receiver or sender, unless `keys` is both the sender and the receiver,
+    /// in which case both are `keys`' encryption public key.
     pub fn decrypt_decoded_partial(
         leg_enc: &bp_leg::LegEncryption<PallasA>,
         role: LegRole,
@@ -1810,6 +1818,10 @@ impl LegEncrypted {
             } => {
                 let (sender, receiver, asset_id, amount) =
                     leg_enc.decrypt_as_sender(&keys.enc.secret.0.0, enc_gen)?;
+                let receiver = match receiver {
+                    Some(receiver) => Some(receiver),
+                    None => Self::own_enc_key_if_both(leg_enc, keys)?,
+                };
                 (Some(sender), receiver, asset_id, amount)
             }
             LegRole {
@@ -1818,6 +1830,10 @@ impl LegEncrypted {
             } => {
                 let (sender, receiver, asset_id, amount) =
                     leg_enc.decrypt_as_receiver(&keys.enc.secret.0.0, enc_gen)?;
+                let sender = match sender {
+                    Some(sender) => Some(sender),
+                    None => Self::own_enc_key_if_both(leg_enc, keys)?,
+                };
                 (sender, Some(receiver), asset_id, amount)
             }
             LegRole {
@@ -1899,6 +1915,15 @@ impl LegEncrypted {
             &*invert_secret_key(&keys.secret.0.0)?,
             &affirmation_key.get_affine()?,
         ))
+    }
+
+    fn own_enc_key_if_both(
+        leg_enc: &bp_leg::LegEncryption<PallasA>,
+        keys: &AccountKeys,
+    ) -> Result<Option<PallasA>, Error> {
+        let pk_enc = keys.enc.public.get_affine()?;
+        let role = leg_enc.identify_role(&keys.enc.secret.0.0, pk_enc)?;
+        Ok((role == Some(bp_leg::Role::Both)).then_some(pk_enc))
     }
 }
 

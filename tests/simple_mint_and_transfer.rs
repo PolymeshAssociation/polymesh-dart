@@ -1117,3 +1117,182 @@ fn test_sender_tries_to_affirms_for_receiver() -> Result<()> {
 
     Ok(())
 }
+
+/// Settle a leg whose sender and receiver are the same account.
+///
+/// Steps:
+/// 1. Create an asset issuer and an auditor.
+/// 2. The asset issuer creates an asset with the auditor and mints it to their account.
+/// 3. The asset issuer creates a settlement with one leg from their account to itself.
+/// 4. The asset issuer affirms the leg as the sender.
+/// 5. The asset issuer affirms the leg as the receiver, which executes the settlement.
+/// 6. The auditor decrypts the leg details.
+/// 7. The asset issuer claims the assets as the receiver.
+/// 8. The asset issuer updates their sender counter, which finalizes the settlement.
+/// 9. The asset issuer's balance is unchanged.
+#[test]
+fn test_settle_leg_with_same_sender_and_receiver() -> Result<()> {
+    let mut rng = rand::thread_rng();
+
+    let mut test_with_config = |config: LegConfig| -> Result<()> {
+        let minted = 1000;
+        let amount = 300;
+
+        // Setup chain state.
+        let mut chain = DartChainState::new()?;
+
+        // Setup an off-chain curve-tree prover.
+        let mut account_tree = DartProverAccountTree::new()?;
+        account_tree.apply_updates(&chain)?;
+
+        // Step 1: Create an asset issuer and an auditor.
+        let users = chain.create_signers(&["AssetIssuer", "Auditor"])?;
+        let mut issuer = DartUser::new(&users[0]);
+        let mut auditor = DartUser::new(&users[1]);
+
+        let issuer_acct = issuer.create_and_register_account(&mut rng, &mut chain, "1")?;
+        let auditor_acct = auditor.create_and_register_account(&mut rng, &mut chain, "1")?;
+        let auditor_enc = auditor_acct.public_keys().enc.clone();
+
+        // Step 2: The asset issuer creates an asset with the auditor and mints it to their account.
+        let asset_id = issuer.create_asset(&mut chain, &[], &[auditor_enc])?;
+        let asset = chain.get_asset_state(asset_id)?;
+
+        issuer_acct.initialize_asset(&mut rng, &mut chain, asset_id)?;
+
+        // End the block to finalize the new account.
+        chain.end_block()?;
+        account_tree.apply_updates(&chain)?;
+
+        issuer_acct.mint_asset(
+            &mut rng,
+            &mut chain,
+            account_tree.prover_account_tree(),
+            asset_id,
+            minted,
+        )?;
+
+        // Step 3: The asset issuer creates a settlement from their account to itself.
+        let settlement = SettlementBuilder::new(b"TestSelfLeg")
+            .leg(LegBuilder {
+                sender: issuer_acct.public_keys(),
+                receiver: issuer_acct.public_keys(),
+                asset,
+                amount,
+                config,
+                public_enc_keys: vec![],
+            })
+            .encrypt_and_prove(&mut rng, chain.asset_tree())?;
+        let settlement_id = issuer.create_settlement(&mut chain, settlement)?;
+        let leg_ref = LegRef::new(settlement_id.into(), 0);
+
+        // End the block to finalize the settlement and the minted account state.
+        chain.end_block()?;
+        account_tree.apply_updates(&chain)?;
+
+        // Leg scanning reports the account as the sender and shows it on both sides.
+        let issuer_enc = issuer_acct.public_keys().enc;
+        let (leg, role) = chain
+            .get_settlement_leg(&leg_ref)?
+            .enc
+            .try_decrypt_partial(&issuer_acct.keys())?
+            .ok_or_else(|| anyhow::anyhow!("Issuer is not a party of the leg"))?;
+        assert_eq!(role, LegRole::sender());
+        assert_eq!(leg.sender, Some(issuer_enc));
+        assert_eq!(leg.receiver, Some(issuer_enc));
+        assert_eq!((leg.asset_id, leg.amount), (asset_id, amount));
+
+        // Step 4: The asset issuer affirms the leg as the sender.
+        issuer_acct.sender_affirmation(
+            &mut rng,
+            &mut chain,
+            account_tree.prover_account_tree(),
+            &leg_ref,
+            asset_id,
+            amount,
+        )?;
+        assert_eq!(
+            issuer_acct
+                .get_account_asset_state(asset_id)?
+                .current_state
+                .balance,
+            minted - amount
+        );
+
+        // End the block so the receiver affirmation spends the state the sender affirmation created.
+        chain.end_block()?;
+        account_tree.apply_updates(&chain)?;
+
+        assert_eq!(
+            chain.get_settlement_status(settlement_id)?,
+            SettlementStatus::Pending
+        );
+
+        // Step 5: The asset issuer affirms the leg as the receiver.
+        issuer_acct.receiver_affirmation(
+            &mut rng,
+            &mut chain,
+            account_tree.prover_account_tree(),
+            &leg_ref,
+            asset_id,
+            amount,
+        )?;
+        assert_eq!(
+            chain.get_settlement_status(settlement_id)?,
+            SettlementStatus::Executed
+        );
+
+        // Step 6: The auditor decrypts the leg details.
+        let leg = auditor_acct.decrypt_leg(&chain, &leg_ref, LegRole::auditor(0))?;
+        assert_eq!(leg.sender, Some(issuer_enc));
+        assert_eq!(leg.receiver, Some(issuer_enc));
+        assert_eq!((leg.asset_id, leg.amount), (asset_id, amount));
+
+        chain.end_block()?;
+        account_tree.apply_updates(&chain)?;
+
+        // Step 7: The asset issuer claims the assets as the receiver.
+        issuer_acct.receiver_claims(
+            &mut rng,
+            &mut chain,
+            account_tree.prover_account_tree(),
+            &leg_ref,
+        )?;
+
+        chain.end_block()?;
+        account_tree.apply_updates(&chain)?;
+
+        // Step 8: The asset issuer updates their sender counter.
+        issuer_acct.sender_counter_update(
+            &mut rng,
+            &mut chain,
+            account_tree.prover_account_tree(),
+            &leg_ref,
+        )?;
+        assert_eq!(
+            chain.get_settlement_status(settlement_id)?,
+            SettlementStatus::Finalized
+        );
+
+        // Step 9: The asset issuer's balance is unchanged and no transaction is pending.
+        let state = issuer_acct.get_account_asset_state(asset_id)?.current_state;
+        assert_eq!(state.balance, minted);
+        assert_eq!(state.counter, 0);
+
+        Ok(())
+    };
+
+    for reveal_asset_id in [false, true] {
+        for visibility in [
+            PartyVisibility::FullVisibility,
+            PartyVisibility::NoVisibility,
+        ] {
+            test_with_config(LegConfig {
+                reveal_asset_id,
+                visibility,
+            })?;
+        }
+    }
+
+    Ok(())
+}

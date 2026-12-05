@@ -1461,8 +1461,6 @@ impl<
             }
         }
 
-        ensure_sender_receiver_not_same(&leg_enc, Error::ProofVerificationError)?;
-
         ensure_eph_key_not_identity(&leg_enc, Error::ProofVerificationError)?;
 
         ensure_participant_prime_cts_not_identity(&leg_enc, Error::ProofVerificationError)?;
@@ -2751,7 +2749,6 @@ pub(crate) fn ensure_leg_encryption_consistent<
             }
         }
 
-        ensure_sender_receiver_not_same(leg_enc, Error::ProofGenerationError)?;
         ensure_eph_key_not_identity(leg_enc, Error::ProofGenerationError)?;
         ensure_participant_prime_cts_not_identity(leg_enc, Error::ProofGenerationError)?;
         Ok(())
@@ -2769,50 +2766,6 @@ pub(crate) fn ensure_participant_prime_cts_not_identity<G0: SWCurveConfig>(
     }
     if core.ct_r_prime.is_zero() {
         return Err(err("leg_enc.ct_r_prime is identity".to_string()));
-    }
-    Ok(())
-}
-
-/// Errors with `err`: `Error::ProofGenerationError` on the prover and `Error::ProofVerificationError` on the verifier.
-pub(crate) fn ensure_sender_receiver_not_same<G0: SWCurveConfig>(
-    leg_enc: &LegEncryption<Affine<G0>>,
-    err: fn(String) -> Error,
-) -> Result<()> {
-    if let Some(r2) = leg_enc.leg_enc_core_and_eph_keys.eph_pk_s.r2 {
-        if leg_enc.leg_enc_core_and_eph_keys.eph_pk_r.r2 == r2 {
-            return Err(err("leg_enc.eph_pk_r.r2 == leg_enc.eph_pk_s.r2".to_string()));
-        }
-    }
-
-    if let Some(r1) = leg_enc.leg_enc_core_and_eph_keys.eph_pk_r.r1 {
-        if leg_enc.leg_enc_core_and_eph_keys.eph_pk_s.r1 == r1 {
-            return Err(err("leg_enc.eph_pk_r.r1 == leg_enc.eph_pk_s.r1".to_string()));
-        }
-    }
-
-    if leg_enc.leg_enc_core_and_eph_keys.eph_pk_s.r3
-        == leg_enc.leg_enc_core_and_eph_keys.eph_pk_r.r3
-    {
-        return Err(err(
-            "leg_enc.eph_pk_s.r3 and leg_enc.eph_pk_r.r3 are equal".to_string()
-        ));
-    }
-
-    if !leg_enc.is_asset_id_revealed()
-        && (leg_enc.leg_enc_core_and_eph_keys.eph_pk_s.r4
-            == leg_enc.leg_enc_core_and_eph_keys.eph_pk_r.r4)
-    {
-        return Err(err(
-            "leg_enc.eph_pk_s.r4 and leg_enc.eph_pk_r.r4 are equal".to_string()
-        ));
-    }
-
-    if leg_enc.leg_enc_core_and_eph_keys.eph_pk_s.r5
-        == leg_enc.leg_enc_core_and_eph_keys.eph_pk_r.r6
-    {
-        return Err(err(
-            "leg_enc.eph_pk_s.r5 and leg_enc.eph_pk_r.r6 are equal".to_string()
-        ));
     }
     Ok(())
 }
