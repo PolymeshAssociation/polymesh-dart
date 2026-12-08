@@ -3910,7 +3910,7 @@ where
     let t_bp = SchnorrCommitment::new(
         &bp_gens_vec_for_randomness_relations(pc_gens, bp_gens),
         vec![
-            comm_blinding,
+            G0::ScalarField::rand(rng),
             blindings.initial_rho_blinding,
             blindings.old_rho_blinding,
             blindings.new_rho_blinding,
