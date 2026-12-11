@@ -508,10 +508,6 @@ impl<F: PrimeField, G: AffineRepr<ScalarField = F>> Leg<G> {
             if asset_id > MAX_ASSET_ID {
                 return Err(Error::AssetIdTooLarge(asset_id));
             }
-            // Not allowing sender and receiver to be the same key to be consistent with non-confidential assets
-            if pk_s_e == pk_r_e {
-                return Err(Error::SameSenderAndReceiverNotAllowed());
-            }
         }
         Ok(Self {
             core: LegCore {
@@ -871,7 +867,7 @@ impl<F: PrimeField, G: AffineRepr<ScalarField = F>> LegEncryption<G> {
         ct - eph_pk * sk_inv
     }
 
-    /// Whether `pk_enc`'s holder is this leg's sender, receiver, or neither.
+    /// Whether `pk_enc`'s holder is this leg's sender, receiver, both, or neither.
     pub fn identify_role(&self, sk_enc: &F, pk_enc: G) -> Result<Option<Role>> {
         let mut sk_inv = sk_enc.inverse().ok_or(Error::InvertingZero)?;
         let keys = &self.leg_enc_core_and_eph_keys;
@@ -879,13 +875,7 @@ impl<F: PrimeField, G: AffineRepr<ScalarField = F>> LegEncryption<G> {
         let receiver = Self::decrypt_element_with_sk_inv(&sk_inv, keys.core.ct_r, keys.eph_pk_r.r2);
         sk_inv.zeroize();
         let pk_enc = pk_enc.into_group();
-        Ok(if sender == pk_enc {
-            Some(Role::Sender)
-        } else if receiver == pk_enc {
-            Some(Role::Receiver)
-        } else {
-            None
-        })
+        Ok(Role::from_matches(sender == pk_enc, receiver == pk_enc))
     }
 
     /// Decrypt as sender using `sk_enc`. Sender can always decrypt own pk, amount, and asset_id
@@ -1172,16 +1162,33 @@ impl<F: PrimeField, G: AffineRepr<ScalarField = F>> LegEncryption<G> {
     }
 }
 
-/// Whether a party is the sender or receiver of a leg.
+/// Whether a party is the sender, receiver, or both sender and receiver of a leg.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum Role {
     Sender,
     Receiver,
+    Both,
 }
 
 impl Role {
+    /// True for `Sender` and `Both`.
     pub fn is_sender(&self) -> bool {
-        matches!(self, Self::Sender)
+        matches!(self, Self::Sender | Self::Both)
+    }
+
+    /// True for `Receiver` and `Both`.
+    pub fn is_receiver(&self) -> bool {
+        matches!(self, Self::Receiver | Self::Both)
+    }
+
+    /// `None` when the party is neither sender nor receiver.
+    pub fn from_matches(is_sender: bool, is_receiver: bool) -> Option<Self> {
+        match (is_sender, is_receiver) {
+            (true, true) => Some(Self::Both),
+            (true, false) => Some(Self::Sender),
+            (false, true) => Some(Self::Receiver),
+            (false, false) => None,
+        }
     }
 }
 
@@ -1278,7 +1285,7 @@ impl<P: GLVConfig> LegEncryption<Affine<P>> {
         Ok(out)
     }
 
-    /// For each leg, whether `pk_enc`'s holder is its sender, receiver, or neither, recovering both
+    /// For each leg, whether `pk_enc`'s holder is its sender, receiver, both, or neither, recovering both
     /// party public keys across the whole batch under one `sk_enc`.
     pub fn batch_identify_role(
         legs: &[Self],
@@ -1300,15 +1307,7 @@ impl<P: GLVConfig> LegEncryption<Affine<P>> {
         let pts = batch_decrypt_points::<P>(&eph_pks, &cts, sk_enc)?;
 
         Ok((0..n)
-            .map(|i| {
-                if pts[2 * i] == pk_enc {
-                    Some(Role::Sender)
-                } else if pts[2 * i + 1] == pk_enc {
-                    Some(Role::Receiver)
-                } else {
-                    None
-                }
-            })
+            .map(|i| Role::from_matches(pts[2 * i] == pk_enc, pts[2 * i + 1] == pk_enc))
             .collect())
     }
 

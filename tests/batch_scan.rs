@@ -412,3 +412,76 @@ fn partial_decrypt_as_auditor_and_mediator() {
         );
     }
 }
+
+/// A key that is both the sender and receiver is reported as sender and sees itself on both sides,
+/// under every `PartyVisibility`.
+#[test]
+#[allow(deprecated)]
+fn same_sender_and_receiver_decrypt() {
+    let mut rng = rand::thread_rng();
+    let keys = AccountKeys::rand(&mut rng).unwrap();
+    let outsider = AccountKeys::rand(&mut rng).unwrap();
+    let pk = keys.public_keys().enc;
+    let full_leg = DecryptedLeg {
+        sender: Some(pk),
+        receiver: Some(pk),
+        asset_id: ASSET_ID,
+        amount: AMOUNT,
+    };
+    let no_auditor = None::<fn(&AssetId) -> Option<Balance>>;
+
+    for visibility in [
+        PartyVisibility::FullVisibility,
+        PartyVisibility::OnlySenderSeesReceiver,
+        PartyVisibility::OnlyReceiverSeesSender,
+        PartyVisibility::NoVisibility,
+    ] {
+        for reveal_asset_id in [false, true] {
+            let leg_enc = encrypt_leg(
+                &mut rng,
+                pk,
+                pk,
+                ASSET_ID,
+                AMOUNT,
+                visibility,
+                reveal_asset_id,
+                vec![],
+                vec![],
+            );
+            assert_eq!(
+                leg_enc.try_decrypt_partial(&keys).unwrap(),
+                Some((full_leg.clone(), LegRole::sender()))
+            );
+            let (leg, role) = leg_enc.try_decrypt(&keys).unwrap();
+            assert_eq!(
+                (DecryptedLeg::from(leg), role),
+                (full_leg.clone(), LegRole::sender())
+            );
+            assert_eq!(
+                leg_enc.is_party(&keys.enc, true, None, no_auditor).unwrap(),
+                Some(LegRole::sender())
+            );
+
+            let decoded = leg_enc.decode().unwrap();
+            for role in [LegRole::sender(), LegRole::receiver()] {
+                assert_eq!(leg_enc.decrypt_partial(role, &keys).unwrap(), full_leg);
+                assert_eq!(
+                    LegEncrypted::decrypt_decoded_partial(&decoded, role, &keys).unwrap(),
+                    full_leg
+                );
+                assert_eq!(
+                    DecryptedLeg::from(leg_enc.decrypt(role, &keys).unwrap()),
+                    full_leg
+                );
+                assert_eq!(
+                    DecryptedLeg::from(
+                        LegEncrypted::decrypt_decoded(&decoded, role, &keys).unwrap()
+                    ),
+                    full_leg
+                );
+            }
+
+            assert!(leg_enc.try_decrypt_partial(&outsider).unwrap().is_none());
+        }
+    }
+}

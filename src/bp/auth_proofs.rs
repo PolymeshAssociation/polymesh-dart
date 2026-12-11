@@ -87,15 +87,15 @@ pub fn derive_fee_account_randomness(
     counter_s: SkGenCounter,
     request: &AccountRandomnessDeviceRequest,
 ) -> Result<FeeAccountRandomnessDeviceResponse, Error> {
-    let (initial_rho, initial_randomness) = seed.derive_fee_account_randomness::<PallasA>(
+    let (randomness, rho_randomness) = seed.derive_fee_account_randomness::<PallasA>(
         path,
         counter_s,
         request.asset_id,
         request.counter,
     )?;
     Ok(FeeAccountRandomnessDeviceResponse {
-        initial_rho: WrappedCanonical::wrap(&initial_rho)?,
-        initial_randomness: WrappedCanonical::wrap(&initial_randomness)?,
+        randomness: WrappedCanonical::wrap(&randomness)?,
+        rho_randomness: WrappedCanonical::wrap(&rho_randomness)?,
     })
 }
 
@@ -155,8 +155,9 @@ fn asset_id_balance_for_fee_reg_txn(txn_type: DeviceTxnType) -> Result<(AssetId,
 }
 
 /// Create `AuthProofOnlySk` for fee account registration, bound to the commitment to a new fee
-/// account with the `(initial_rho, initial_randomness)` of `derive_fee_account_randomness` for
-/// `seed`, `path`, `counter_s` and the request's asset id and counter. Rejects either of small order.
+/// account with the `(randomness, rho_randomness)` of `derive_fee_account_randomness` for
+/// `seed`, `path`, `counter_s` and the request's asset id and counter. Rejects an `initial_rho` or
+/// `initial_randomness` of small order.
 pub fn create_fee_account_registration_auth_proof<R: RngCore + CryptoRng>(
     rng: &mut R,
     key: &AuthSigningKey,
@@ -167,42 +168,51 @@ pub fn create_fee_account_registration_auth_proof<R: RngCore + CryptoRng>(
     gens: &DeviceGenerators,
 ) -> Result<FeeAccountRegistrationDeviceResponse, Error> {
     let (asset_id, _) = asset_id_balance_for_fee_reg_txn(request.txn_type)?;
-    let (initial_rho, initial_randomness) =
+    let (randomness, rho_randomness) =
         seed.derive_fee_account_randomness::<PallasA>(path, counter_s, asset_id, request.counter)?;
-    fee_account_registration_auth_proof(rng, key, initial_rho, initial_randomness, request, gens)
+    fee_account_registration_auth_proof(rng, key, randomness, rho_randomness, request, gens)
 }
 
-/// `create_fee_account_registration_auth_proof` for a fee account opened with `initial_rho` and
-/// `initial_randomness` instead of the master seed's.
+/// `create_fee_account_registration_auth_proof` for a fee account opened with `randomness` and
+/// `rho_randomness` instead of the master seed's.
 #[cfg(feature = "host_proofs")]
 pub fn create_fee_account_registration_auth_proof_given_randomness<R: RngCore + CryptoRng>(
     rng: &mut R,
     key: &AuthSigningKey,
-    initial_rho: PallasScalar,
-    initial_randomness: PallasScalar,
+    randomness: PallasScalar,
+    rho_randomness: PallasScalar,
     request: &FeeAccountRegistrationDeviceRequest,
     gens: &DeviceGenerators,
 ) -> Result<FeeAccountRegistrationDeviceResponse, Error> {
-    fee_account_registration_auth_proof(rng, key, initial_rho, initial_randomness, request, gens)
+    fee_account_registration_auth_proof(rng, key, randomness, rho_randomness, request, gens)
 }
 
 fn fee_account_registration_auth_proof<R: RngCore + CryptoRng>(
     rng: &mut R,
     key: &AuthSigningKey,
-    initial_rho: PallasScalar,
-    initial_randomness: PallasScalar,
+    randomness: PallasScalar,
+    rho_randomness: PallasScalar,
     request: &FeeAccountRegistrationDeviceRequest,
     gens: &DeviceGenerators,
 ) -> Result<FeeAccountRegistrationDeviceResponse, Error> {
     let (asset_id, balance) = asset_id_balance_for_fee_reg_txn(request.txn_type)?;
     let nonce = ledger_nonce(&request.challenge_h_bytes, &request.nonce);
     let pk = PallasA::try_from(&request.pk)?;
+
+    // Without `std` the parameters are built per call and freed after.
+    #[cfg(feature = "std")]
+    let poseidon_params = get_poseidon2_params_for_2_1_hashing()?;
+    #[cfg(not(feature = "std"))]
+    let poseidon_params = &new_poseidon2_params_for_2_1_hashing()?;
+
     let account_commitment = fee_registration_account_commitment(
         &pk,
         asset_id,
         balance,
-        initial_rho,
-        initial_randomness,
+        request.counter,
+        randomness,
+        rho_randomness,
+        poseidon_params,
         &PALLAS_FR_SMOOTH_ORDER,
         &gens.account_comm_key,
     )?;
@@ -474,6 +484,7 @@ mod tests {
     use super::*;
     use ark_serialize::CanonicalSerialize;
     use ark_std::vec;
+    use polymesh_dart_bp::fee_account::{fee_initial_rho, fee_rho_context};
 
     /// Pins the seed-to-key derivation the Ledger app uses for its account keys.
     #[test]
@@ -507,6 +518,39 @@ mod tests {
         assert_eq!(
             hex::encode(fee.encode()),
             "80d2c669287607e8ca90edb19c5e0a6296c9935db919ce871324ae892a6bc7b8378008171ba37958458c19b91865096cbeb3a3d8373a6905f2e1d65aedab818c3a3f"
+        );
+    }
+
+    #[test]
+    fn fee_initial_rho_known_answer() {
+        let seed = BPMasterSeed::new(vec![7u8; 32]);
+        let g = DeviceGenerators::new().unwrap();
+        let keys = AuthSigningKeys::from_master_seed(&seed, b"", 0).unwrap();
+        let (_, pk) = keygen_sig_given_sk(keys.sk_aff, g.sig_key_gen());
+        let (_, rho_randomness) = seed
+            .derive_fee_account_randomness::<PallasA>(b"", 0, 5, 3)
+            .unwrap();
+        let encode = |x: PallasScalar| {
+            let mut bytes = Vec::new();
+            x.serialize_compressed(&mut bytes).unwrap();
+            hex::encode(bytes)
+        };
+        let ctx = fee_rho_context(&pk.0, 5, 3).unwrap();
+        let rho = fee_initial_rho(
+            &pk.0,
+            5,
+            3,
+            rho_randomness,
+            get_poseidon2_params_for_2_1_hashing().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            encode(ctx),
+            "01f448e96b70f0269b2cdabc12cc3f785cd8c3b23463e609ee11f2dac0cc443c"
+        );
+        assert_eq!(
+            encode(rho),
+            "d8a9ef8cc403b5c0f3e330e47d450b3289014dc453715e66969b6a48197f3f39"
         );
     }
 
@@ -789,12 +833,11 @@ mod tests {
             }
         }
 
-        /// Commitment to a new fee account of `key` opened with `initial_rho` and
-        /// `initial_randomness`.
+        /// Commitment to a new fee account of `key` opened with `randomness` and `rho_randomness`.
         fn fee_account_commitment(
             key: &AuthSigningKey,
-            initial_rho: PallasScalar,
-            initial_randomness: PallasScalar,
+            randomness: PallasScalar,
+            rho_randomness: PallasScalar,
             g: &DeviceGenerators,
         ) -> PallasA {
             let (_, pk) = keygen_sig_given_sk(key.sk, g.sig_key_gen());
@@ -802,8 +845,10 @@ mod tests {
                 pk.0,
                 FEE_BALANCE,
                 ASSET_ID,
-                initial_rho,
-                initial_randomness,
+                COUNTER,
+                randomness,
+                rho_randomness,
+                &poseidon_params().params,
             )
             .unwrap()
             .commit(&g.account_comm_key)
@@ -842,10 +887,10 @@ mod tests {
                 &mut rng, &key, &seed, SEED_PATH, 0, &request, &g,
             )
             .unwrap();
-            let (initial_rho, initial_randomness) = seed
+            let (randomness, rho_randomness) = seed
                 .derive_fee_account_randomness::<PallasA>(SEED_PATH, 0, ASSET_ID, COUNTER)
                 .unwrap();
-            let seed_account = fee_account_commitment(&key, initial_rho, initial_randomness, &g);
+            let seed_account = fee_account_commitment(&key, randomness, rho_randomness, &g);
             assert!(fee_verifies(&response, &request, &seed_account, &g));
 
             // A registered commitment with host-chosen randomness, or with the non-fee randomness
@@ -857,6 +902,22 @@ mod tests {
                 &g,
             );
             assert!(!fee_verifies(&response, &request, &host_chosen, &g));
+            // A commitment with the seed's randomness and `rho_randomness` used as `initial_rho`
+            // directly.
+            let (_, pk) = keygen_sig_given_sk(key.sk, g.sig_key_gen());
+            let unhashed = BPFeeAccountState {
+                pk: pk.0,
+                balance: FEE_BALANCE,
+                asset_id: ASSET_ID,
+                initial_rho: rho_randomness,
+                initial_randomness: randomness,
+                rho: rho_randomness,
+                randomness,
+            }
+            .commit(&g.account_comm_key)
+            .unwrap()
+            .0;
+            assert!(!fee_verifies(&response, &request, &unhashed, &g));
             let (s, rr) = seed
                 .derive_account_randomness::<PallasA>(SEED_PATH, 0, ASSET_ID, COUNTER)
                 .unwrap();
@@ -892,27 +953,26 @@ mod tests {
                 sk: seed_and_keys().1.sk_aff,
             };
             let request = fee_registration_request(&key, &g);
-            let prove = |rng: &mut _, initial_rho, initial_randomness| {
+            let prove = |rng: &mut _, randomness, rho_randomness| {
                 create_fee_account_registration_auth_proof_given_randomness(
                     rng,
                     &key,
-                    initial_rho,
-                    initial_randomness,
+                    randomness,
+                    rho_randomness,
                     &request,
                     &g,
                 )
             };
 
-            let (rho, s) = (PallasScalar::rand(&mut rng), PallasScalar::rand(&mut rng));
-            prove(&mut rng, rho, s).unwrap();
+            let (s, rr) = (PallasScalar::rand(&mut rng), PallasScalar::rand(&mut rng));
+            prove(&mut rng, s, rr).unwrap();
             for small in [
                 PallasScalar::from(0u8),
                 PallasScalar::from(1u8),
                 -PallasScalar::from(1u8),
                 PallasScalar::TWO_ADIC_ROOT_OF_UNITY,
             ] {
-                assert!(prove(&mut rng, small, s).is_err());
-                assert!(prove(&mut rng, rho, small).is_err());
+                assert!(prove(&mut rng, small, rr).is_err());
             }
         }
     }

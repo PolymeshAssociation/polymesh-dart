@@ -185,15 +185,21 @@ fn speculos_fee_register_topup_pay() {
         &mut &account_randomness_bytes(&mut dev, true, FEE_ASSET_ID, COUNTER)[..],
     )
     .unwrap();
-    let mut fee_state =
-        fee_account_state_from_pubkey_given_randomness(&pk, FEE_ASSET_ID, 1000, &randomness)
-            .unwrap();
+    let (mut fee_state, rho_randomness) = fee_account_state_from_pubkey_given_randomness(
+        &pk,
+        FEE_ASSET_ID,
+        1000,
+        COUNTER,
+        &randomness,
+    )
+    .unwrap();
     let (protocol, request) =
-        FeeRegHostProtocol::init(&mut rng, &pk, &fee_state, COUNTER, IDENTITY).unwrap();
+        FeeRegHostProtocol::init(&mut rng, &pk, &fee_state, rho_randomness, COUNTER, IDENTITY)
+            .unwrap();
     let data = dev.send(&full_apdu(INS_FEE_REG, &apdu_data(&request.encode())));
     let response = FeeAccountRegistrationDeviceResponse::decode(&mut &payload(&data)[..]).unwrap();
-    let reg_proof = protocol.finish::<()>(&response).unwrap();
-    reg_proof.verify(IDENTITY).unwrap();
+    let reg_proof = protocol.finish::<_, ()>(&mut rng, &response).unwrap();
+    reg_proof.verify(IDENTITY, &mut rng).unwrap();
 
     let mut fee_tree =
         ProverCurveTree::<FEE_ACCOUNT_TREE_L, FEE_ACCOUNT_TREE_M, FeeAccountTreeConfig>::new(

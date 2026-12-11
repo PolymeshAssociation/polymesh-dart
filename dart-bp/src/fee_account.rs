@@ -3,22 +3,24 @@ use crate::account::common::ensure_non_zero_amount;
 use crate::auth_proofs::fee_account::AuthProofFeePayment;
 use crate::auth_proofs::fee_account::reg_comm_gens;
 pub use crate::auth_proofs::fee_account::{
-    FeeAccountState, FeeAccountStateCommitment, PALLAS_FR_SMOOTH_ORDER,
-    fee_registration_account_commitment,
+    FeeAccountState, FeeAccountStateCommitment, PALLAS_FR_SMOOTH_ORDER, fee_initial_rho,
+    fee_registration_account_commitment, fee_rho_context,
 };
 use crate::auth_proofs::{AuthProofOnlySk, AuthProofOnlySkProtocol, DeviceTxnType};
 use crate::dst;
 use crate::error::*;
+use crate::poseidon_impls::poseidon_2::Poseidon2Params;
+use crate::poseidon_impls::poseidon_2::constraints::Poseidon_hash_2_constraints_simple;
 use crate::util::{
-    BPProof, append_auth_proof_and_get_challenge, bp_gens_vec_for_randomness_relations,
-    enforce_constraints_for_randomness_relations, get_verification_tuples_with_rng,
-    handle_verification_tuples, host_rand_new_comm_anchor_challenge_contribution,
-    init_host_rand_new_comm_anchor_protocol, make_ledger_nonce, prove_with_rng,
-    verify_host_rand_new_comm_anchor,
+    BPProof, append_auth_proof_and_get_challenge, bp_gens_for_vec_commitment,
+    bp_gens_vec_for_randomness_relations, enforce_constraints_for_randomness_relations,
+    get_verification_tuples_with_rng, handle_verification_tuple, handle_verification_tuples,
+    host_rand_new_comm_anchor_challenge_contribution, init_host_rand_new_comm_anchor_protocol,
+    make_ledger_nonce, prove_with_rng, verify_host_rand_new_comm_anchor,
 };
 use crate::{
-    ASSET_ID_LABEL, INCREASE_BAL_BY_LABEL, NONCE_LABEL, PK_LABEL, RE_RANDOMIZED_PATH_LABEL,
-    ROOT_LABEL, TXN_CHALLENGE_LABEL, TXN_EVEN_LABEL, TXN_ODD_LABEL,
+    ASSET_ID_LABEL, INCREASE_BAL_BY_LABEL, NONCE_LABEL, NULLIFIER_SK_GEN_COUNTER_LABEL, PK_LABEL,
+    RE_RANDOMIZED_PATH_LABEL, ROOT_LABEL, TXN_CHALLENGE_LABEL, TXN_EVEN_LABEL, TXN_ODD_LABEL,
     UPDATED_ACCOUNT_COMMITMENT_LABEL, add_to_transcript,
 };
 use ark_dlog_gadget::dlog::DiscreteLogParameters;
@@ -30,7 +32,9 @@ use ark_serialize::{CanonicalDeserialize, CanonicalSerialize};
 use ark_std::collections::BTreeMap;
 use ark_std::string::ToString;
 use ark_std::{UniformRand, format, vec, vec::Vec};
-use bulletproofs::r1cs::{ConstraintSystem, Prover, VerificationTuple, Verifier};
+use bulletproofs::r1cs::{
+    ConstraintSystem, LinearCombination, Prover, R1CSProof, Variable, VerificationTuple, Verifier,
+};
 use bulletproofs::{BulletproofGens, PedersenGens};
 use curve_tree_relations::curve_tree::{Root, SelectAndRerandomizePathWithDivisorComms};
 use curve_tree_relations::curve_tree_prover::CurveTreeWitnessPath;
@@ -38,7 +42,9 @@ use curve_tree_relations::parameters::SelRerandProofParametersNew;
 use curve_tree_relations::range_proof::range_proof;
 use dock_crypto_utils::randomized_mult_checker::RandomizedMultChecker;
 use dock_crypto_utils::transcript::{MerlinTranscript, Transcript};
-use polymesh_dart_common::{AssetId, Balance, FEE_BALANCE_BITS, MAX_FEE_BALANCE};
+use polymesh_dart_common::{
+    AssetId, Balance, FEE_BALANCE_BITS, MAX_FEE_BALANCE, NullifierSkGenCounter,
+};
 use rand_core::CryptoRngCore;
 use schnorr_pok::discrete_log::{
     PokDiscreteLogProtocol, PokPedersenCommitment, PokPedersenCommitmentProtocol,
@@ -76,14 +82,27 @@ pub const FEE_REG_TXN_LABEL: &'static [u8; 24] = b"fee_account_registration";
 // proof of knowledge of secret key in the public key and the second prover's proof of knowledge of other witnesses in `C' = G_i * rho + G_j * s + ....`
 // Now the verifier can check that `C = C' + pk` as `pk(=G * sk)` is public
 
-/// Proves `C - D = (g_rho + g_current_rho) * rho + (g_randomness + g_current_randomness) * randomness`,
-/// so a registered state has `initial_rho = rho` and `initial_randomness = randomness`.
+/// Proves `C - D = (g_rho + g_current_rho) * initial_rho + (g_randomness + g_current_randomness) * initial_randomness`,
+/// so a registered state has `rho = initial_rho` and `randomness = initial_randomness`, and in the
+/// R1CS proof `initial_rho = Poseidon2(rho_randomness, fee_rho_context(pk, asset_id, counter))`.
 #[derive(Clone, Debug, CanonicalSerialize, CanonicalDeserialize)]
-pub struct RegTxnWithoutSkProof<G: AffineRepr>(pub PokPedersenCommitment<G>);
+pub struct RegTxnWithoutSkProof<G: AffineRepr> {
+    /// Proof of knowledge of `initial_rho, initial_randomness` in `C - D`.
+    pub resp_comm: PokPedersenCommitment<G>,
+    /// Bulletproof vector commitment to `rho_randomness, initial_rho`.
+    pub comm_rho_bp: G,
+    /// Responses for the blinding and `rho_randomness` of `comm_rho_bp`. The response for
+    /// `initial_rho` is `resp_comm.response1`.
+    pub resp_comm_rho_bp: PartialSchnorrResponse<G>,
+    pub proof: R1CSProof<G>,
+}
 
-#[derive(Clone)]
 pub struct RegTxnProofWithoutSkProtocol<G: AffineRepr> {
-    pub comm_protocol: PokPedersenCommitmentProtocol<G>,
+    comm_protocol: PokPedersenCommitmentProtocol<G>,
+    t_comm_rho_bp: SchnorrCommitment<G>,
+    comm_rho_bp: G,
+    comm_rho_bp_blinding: G::ScalarField,
+    rho_randomness: G::ScalarField,
 }
 
 #[derive(Clone, Debug, CanonicalSerialize, CanonicalDeserialize)]
@@ -93,44 +112,61 @@ pub struct RegTxnProof<G: AffineRepr> {
 }
 
 impl<G: AffineRepr> RegTxnProofWithoutSkProtocol<G> {
-    pub fn init<R: CryptoRngCore>(
+    /// `init_with_given_prover` with a new prover over a `FEE_REG_TXN_LABEL` transcript.
+    pub fn init<'g, R: CryptoRngCore>(
         rng: &mut R,
         account: &FeeAccountState<G>,
         account_commitment: FeeAccountStateCommitment<G>,
+        rho_randomness: G::ScalarField,
+        counter: NullifierSkGenCounter,
         nonce: &[u8],
         account_comm_key: impl AccountCommitmentKeyTrait<G>,
-    ) -> Result<Self> {
-        let mut transcript = MerlinTranscript::new(FEE_REG_TXN_LABEL);
-        Self::init_with_given_transcript(
+        pc_gens: &'g PedersenGens<G>,
+        bp_gens: &BulletproofGens<G>,
+        poseidon_config: &Poseidon2Params<G::ScalarField>,
+    ) -> Result<(Self, Prover<'g, MerlinTranscript, G>)> {
+        let mut prover = Prover::new(pc_gens, MerlinTranscript::new(FEE_REG_TXN_LABEL));
+        let proto = Self::init_with_given_prover(
             rng,
             account,
             account_commitment,
+            rho_randomness,
+            counter,
             nonce,
             account_comm_key,
-            &mut transcript,
-        )
+            pc_gens,
+            bp_gens,
+            poseidon_config,
+            &mut prover,
+        )?;
+        Ok((proto, prover))
     }
 
-    /// Initial sigma protocol and add to transcript
-    pub fn init_with_given_transcript<R: CryptoRngCore>(
+    /// Initial sigma protocol, the R1CS constraints and add to transcript
+    pub fn init_with_given_prover<R: CryptoRngCore>(
         rng: &mut R,
         account: &FeeAccountState<G>,
         account_commitment: FeeAccountStateCommitment<G>,
+        rho_randomness: G::ScalarField,
+        counter: NullifierSkGenCounter,
         nonce: &[u8],
         account_comm_key: impl AccountCommitmentKeyTrait<G>,
-        mut transcript: &mut MerlinTranscript,
+        pc_gens: &PedersenGens<G>,
+        bp_gens: &BulletproofGens<G>,
+        poseidon_config: &Poseidon2Params<G::ScalarField>,
+        prover: &mut Prover<MerlinTranscript, G>,
     ) -> Result<Self> {
+        ensure_correct_registration_state(account, counter, rho_randomness, poseidon_config)?;
         let pk = account.pk;
-        #[cfg(not(feature = "ignore_prover_input_sanitation"))]
-        if account.balance() > MAX_FEE_BALANCE {
-            return Err(Error::AmountTooLarge(account.balance()));
-        }
+        let mut transcript = prover.transcript();
         add_to_transcript!(
             transcript,
             NONCE_LABEL,
             nonce,
             ASSET_ID_LABEL,
             account.asset_id(),
+            NULLIFIER_SK_GEN_COUNTER_LABEL,
+            counter,
             UPDATED_ACCOUNT_COMMITMENT_LABEL,
             account_commitment,
             PK_LABEL,
@@ -141,43 +177,22 @@ impl<G: AffineRepr> RegTxnProofWithoutSkProtocol<G> {
         let D = pk.into_group()
             + (account_comm_key.balance_gen() * G::ScalarField::from(account.balance()))
             + (account_comm_key.asset_id_gen() * G::ScalarField::from(account.asset_id()));
-
-        #[cfg(not(feature = "ignore_prover_input_sanitation"))]
-        if account.rho != account.initial_rho || account.randomness != account.initial_randomness {
-            return Err(Error::ProofGenerationError(
-                "Registered fee account state must have rho = initial_rho and randomness = initial_randomness"
-                    .to_string(),
-            ));
-        }
-        #[cfg(not(feature = "ignore_prover_input_sanitation"))]
-        {
-            use ark_ff::Zero;
-            if account.initial_rho.is_zero() || account.initial_randomness.is_zero() {
-                return Err(Error::ProofGenerationError(
-                    "Registered fee account state must have non-zero initial_rho and initial_randomness"
-                        .to_string(),
-                ));
-            }
-        }
+        let reduced_acc_comm = (account_commitment.0.into_group() - D).into_affine();
 
         let mut rho_blinding = G::ScalarField::rand(rng);
         let mut randomness_blinding = G::ScalarField::rand(rng);
-
         let (rho_gen, randomness_gen) = reg_comm_gens(&account_comm_key);
-        // For proving Comm - D = (g_rho + g_current_rho) * rho + (g_randomness + g_current_randomness) * randomness
+
+        // For proving Comm - D = (g_rho + g_current_rho) * initial_rho + (g_randomness + g_current_randomness) * initial_randomness
         let comm_protocol = PokPedersenCommitmentProtocol::init(
-            account.rho(),
+            account.initial_rho,
             rho_blinding,
             &rho_gen,
-            account.randomness(),
+            account.initial_randomness,
             randomness_blinding,
             &randomness_gen,
         );
-
-        rho_blinding.zeroize();
         randomness_blinding.zeroize();
-
-        let reduced_acc_comm = (account_commitment.0.into_group() - D).into_affine();
         comm_protocol.challenge_contribution(
             &rho_gen,
             &randomness_gen,
@@ -186,48 +201,112 @@ impl<G: AffineRepr> RegTxnProofWithoutSkProtocol<G> {
             &mut transcript,
         )?;
 
-        Ok(Self { comm_protocol })
+        let comm_rho_bp_blinding = G::ScalarField::rand(rng);
+        let (comm_rho_bp, vars) = prover.commit_vec(
+            &[rho_randomness, account.initial_rho],
+            comm_rho_bp_blinding,
+            bp_gens,
+        );
+        RegTxnWithoutSkProof::<G>::enforce_constraints(
+            prover,
+            &pk,
+            account.asset_id(),
+            counter,
+            vars,
+            poseidon_config,
+        )?;
+
+        let t_comm_rho_bp = SchnorrCommitment::new(
+            &RegTxnWithoutSkProof::<G>::bp_gens_for_comm_rho(pc_gens, bp_gens),
+            vec![
+                G::ScalarField::rand(rng),
+                G::ScalarField::rand(rng),
+                rho_blinding,
+            ],
+        );
+        rho_blinding.zeroize();
+        let mut transcript = prover.transcript();
+        t_comm_rho_bp.challenge_contribution(dst::FEE_REG_BP_RHO, &mut transcript)?;
+
+        Ok(Self {
+            comm_protocol,
+            t_comm_rho_bp,
+            comm_rho_bp,
+            comm_rho_bp_blinding,
+            rho_randomness,
+        })
     }
 
-    /// Response for sigma protocol
-    pub fn gen_proof(self, challenge: &G::ScalarField) -> Result<RegTxnWithoutSkProof<G>> {
-        Ok(RegTxnWithoutSkProof(
-            self.comm_protocol.gen_proof(challenge),
-        ))
+    /// Sigma protocol responses for `challenge` and the R1CS proof of `prover`.
+    pub fn gen_proof<R: CryptoRngCore>(
+        mut self,
+        rng: &mut R,
+        challenge: &G::ScalarField,
+        prover: Prover<MerlinTranscript, G>,
+        bp_gens: &BulletproofGens<G>,
+    ) -> Result<RegTxnWithoutSkProof<G>> {
+        let resp_comm = self.comm_protocol.gen_proof(challenge);
+        let mut wits = BTreeMap::new();
+        wits.insert(0, self.comm_rho_bp_blinding);
+        wits.insert(1, self.rho_randomness);
+        let resp_comm_rho_bp = self.t_comm_rho_bp.partial_response(wits, challenge)?;
+        self.comm_rho_bp_blinding.zeroize();
+        self.rho_randomness.zeroize();
+
+        let proof = prover.prove_with_rng(bp_gens, rng)?;
+        Ok(RegTxnWithoutSkProof {
+            resp_comm,
+            comm_rho_bp: self.comm_rho_bp,
+            resp_comm_rho_bp,
+            proof,
+        })
     }
 
     pub fn new<R: CryptoRngCore>(
         rng: &mut R,
         account: &FeeAccountState<G>,
         account_commitment: FeeAccountStateCommitment<G>,
+        rho_randomness: G::ScalarField,
+        counter: NullifierSkGenCounter,
         nonce: &[u8],
         account_comm_key: impl AccountCommitmentKeyTrait<G>,
+        pc_gens: &PedersenGens<G>,
+        bp_gens: &BulletproofGens<G>,
+        poseidon_config: &Poseidon2Params<G::ScalarField>,
     ) -> Result<RegTxnWithoutSkProof<G>> {
-        let mut transcript = MerlinTranscript::new(FEE_REG_TXN_LABEL);
-        let proto = Self::init_with_given_transcript(
+        let (proto, mut prover) = Self::init(
             rng,
             account,
             account_commitment,
+            rho_randomness,
+            counter,
             nonce,
             account_comm_key,
-            &mut transcript,
+            pc_gens,
+            bp_gens,
+            poseidon_config,
         )?;
-        let challenge_h = transcript.challenge_scalar::<G::ScalarField>(TXN_CHALLENGE_LABEL);
-        let proof = proto.gen_proof(&challenge_h)?;
-        Ok(proof)
+        let challenge_h = prover
+            .transcript()
+            .challenge_scalar::<G::ScalarField>(TXN_CHALLENGE_LABEL);
+        proto.gen_proof(rng, &challenge_h, prover, bp_gens)
     }
 }
 
 impl<G: AffineRepr> RegTxnWithoutSkProof<G> {
-    pub fn challenge_contribution(
+    /// Adds the instance, the sigma protocol commitments and the R1CS constraints to `verifier`.
+    /// Returns `C - D`.
+    pub fn challenge_contribution_with_verifier(
         &self,
         pk: &G,
         balance: Balance,
         asset_id: AssetId,
+        counter: NullifierSkGenCounter,
         account_commitment: &FeeAccountStateCommitment<G>,
         nonce: &[u8],
-        account_comm_key: impl AccountCommitmentKeyTrait<G>,
-        mut transcript: &mut MerlinTranscript,
+        account_comm_key: &impl AccountCommitmentKeyTrait<G>,
+        poseidon_config: &Poseidon2Params<G::ScalarField>,
+        verifier: &mut Verifier<MerlinTranscript, G>,
     ) -> Result<G> {
         // The following is just defense in depth. The chain will never pass balance > MAX_FEE_BALANCE
         // and ensures that the "correct" (what was paid for) balance
@@ -237,46 +316,69 @@ impl<G: AffineRepr> RegTxnWithoutSkProof<G> {
         if pk.is_zero() {
             return Err(Error::PointAtIdentity);
         }
-        add_to_transcript!(
-            transcript,
-            NONCE_LABEL,
-            nonce,
-            ASSET_ID_LABEL,
-            asset_id,
-            UPDATED_ACCOUNT_COMMITMENT_LABEL,
-            account_commitment,
-            PK_LABEL,
-            pk
-        );
+        if self.resp_comm_rho_bp.responses.len() != 2 {
+            return Err(Error::DifferentNumberOfResponsesForSigmaProtocol(
+                2,
+                self.resp_comm_rho_bp.responses.len(),
+            ));
+        }
 
-        // D = pk + g_balance * balance + g_asset_id * asset_id
-        let D = pk.into_group()
-            + (account_comm_key.balance_gen() * G::ScalarField::from(balance))
-            + (account_comm_key.asset_id_gen() * G::ScalarField::from(asset_id));
+        let reduced_acc_comm = {
+            let mut transcript = verifier.transcript();
+            add_to_transcript!(
+                transcript,
+                NONCE_LABEL,
+                nonce,
+                ASSET_ID_LABEL,
+                asset_id,
+                NULLIFIER_SK_GEN_COUNTER_LABEL,
+                counter,
+                UPDATED_ACCOUNT_COMMITMENT_LABEL,
+                account_commitment,
+                PK_LABEL,
+                pk
+            );
 
-        let reduced_acc_comm = (account_commitment.0.into_group() - D).into_affine();
-        let (rho_gen, randomness_gen) = reg_comm_gens(&account_comm_key);
-        self.0.challenge_contribution(
-            &rho_gen,
-            &randomness_gen,
-            &reduced_acc_comm,
-            dst::FEE_REG_COMM,
-            &mut transcript,
-        )?;
+            // D = pk + g_balance * balance + g_asset_id * asset_id
+            let D = pk.into_group()
+                + (account_comm_key.balance_gen() * G::ScalarField::from(balance))
+                + (account_comm_key.asset_id_gen() * G::ScalarField::from(asset_id));
+            let reduced_acc_comm = (account_commitment.0.into_group() - D).into_affine();
+            let (rho_gen, randomness_gen) = reg_comm_gens(account_comm_key);
+            self.resp_comm.challenge_contribution(
+                &rho_gen,
+                &randomness_gen,
+                &reduced_acc_comm,
+                dst::FEE_REG_COMM,
+                &mut transcript,
+            )?;
+            reduced_acc_comm
+        };
+
+        let vars = verifier.commit_vec(2, self.comm_rho_bp);
+        Self::enforce_constraints(verifier, pk, asset_id, counter, vars, poseidon_config)?;
+
+        let mut transcript = verifier.transcript();
+        self.resp_comm_rho_bp
+            .challenge_contribution(dst::FEE_REG_BP_RHO, &mut transcript)?;
         Ok(reduced_acc_comm)
     }
 
-    pub fn verify_with_given_transcript(
+    /// Verifies the sigma protocols for `challenge`. `reduced_acc_comm` is the output of
+    /// `challenge_contribution_with_verifier`.
+    pub fn verify_with_challenge(
         &self,
         reduced_acc_comm: G,
-        account_comm_key: impl AccountCommitmentKeyTrait<G>,
+        account_comm_key: &impl AccountCommitmentKeyTrait<G>,
+        pc_gens: &PedersenGens<G>,
+        bp_gens: &BulletproofGens<G>,
         challenge: &G::ScalarField,
         mut rmc: Option<&mut RandomizedMultChecker<G>>,
     ) -> Result<()> {
-        let (rho_gen, randomness_gen) = reg_comm_gens(&account_comm_key);
+        let (rho_gen, randomness_gen) = reg_comm_gens(account_comm_key);
         verify_or_rmc_3!(
             rmc,
-            self.0,
+            self.resp_comm,
             "Account commitment proof verification failed",
             reduced_acc_comm,
             rho_gen,
@@ -284,7 +386,50 @@ impl<G: AffineRepr> RegTxnWithoutSkProof<G> {
             challenge,
         );
 
+        let mut missing_resps = BTreeMap::new();
+        missing_resps.insert(2, self.resp_comm.response1);
+        verify_partial_schnorr_resp_or_rmc!(
+            rmc,
+            self.resp_comm_rho_bp,
+            Self::bp_gens_for_comm_rho(pc_gens, bp_gens).to_vec(),
+            self.comm_rho_bp,
+            challenge,
+            missing_resps,
+        );
         Ok(())
+    }
+
+    /// `initial_rho = Poseidon2(rho_randomness, fee_rho_context(pk, asset_id, counter))` over the
+    /// committed `[rho_randomness, initial_rho]`.
+    fn enforce_constraints<CS: ConstraintSystem<G::ScalarField>>(
+        cs: &mut CS,
+        pk: &G,
+        asset_id: AssetId,
+        counter: NullifierSkGenCounter,
+        mut vars: Vec<Variable<G::ScalarField>>,
+        poseidon_config: &Poseidon2Params<G::ScalarField>,
+    ) -> Result<()> {
+        // Unwrap is fine because caller creates the committed_variables list
+        let var_initial_rho = vars.pop().unwrap();
+        let var_rho_randomness = vars.pop().unwrap();
+        let ctx = LinearCombination::from(fee_rho_context(pk, asset_id, counter)?);
+        let lc_initial_rho = Poseidon_hash_2_constraints_simple(
+            cs,
+            var_rho_randomness.into(),
+            ctx,
+            poseidon_config,
+        )?;
+        cs.constrain(lc_initial_rho - var_initial_rho);
+        Ok(())
+    }
+
+    fn bp_gens_for_comm_rho(pc_gens: &PedersenGens<G>, bp_gens: &BulletproofGens<G>) -> [G; 3] {
+        let mut gens = bp_gens_for_vec_commitment(2, bp_gens);
+        [
+            pc_gens.B_blinding,
+            gens.next().unwrap(),
+            gens.next().unwrap(),
+        ]
     }
 }
 
@@ -294,47 +439,38 @@ impl<G: AffineRepr> RegTxnProof<G> {
         sk: G::ScalarField,
         account: &FeeAccountState<G>,
         account_commitment: FeeAccountStateCommitment<G>,
+        rho_randomness: G::ScalarField,
+        counter: NullifierSkGenCounter,
         nonce: &[u8],
         account_comm_key: impl AccountCommitmentKeyTrait<G>,
-    ) -> Result<Self> {
-        let mut transcript = MerlinTranscript::new(FEE_REG_TXN_LABEL);
-        Self::new_with_given_transcript(
-            rng,
-            sk,
-            account,
-            account_commitment,
-            nonce,
-            account_comm_key,
-            &mut transcript,
-        )
-    }
-
-    pub fn new_with_given_transcript<R: CryptoRngCore>(
-        rng: &mut R,
-        sk: G::ScalarField,
-        account: &FeeAccountState<G>,
-        account_commitment: FeeAccountStateCommitment<G>,
-        nonce: &[u8],
-        account_comm_key: impl AccountCommitmentKeyTrait<G>,
-        mut transcript: &mut MerlinTranscript,
+        pc_gens: &PedersenGens<G>,
+        bp_gens: &BulletproofGens<G>,
+        poseidon_config: &Poseidon2Params<G::ScalarField>,
     ) -> Result<Self> {
         let pk = account.pk;
         let sk_gen = account_comm_key.sk_gen();
-        let partial = RegTxnProofWithoutSkProtocol::init_with_given_transcript(
+        let (partial, mut prover) = RegTxnProofWithoutSkProtocol::init(
             rng,
             account,
             account_commitment,
+            rho_randomness,
+            counter,
             nonce,
             account_comm_key,
-            &mut transcript,
+            pc_gens,
+            bp_gens,
+            poseidon_config,
         )?;
 
-        let auth_protocol = AuthProofOnlySkProtocol::init(rng, sk, &pk, &sk_gen, &mut transcript)?;
+        let auth_protocol =
+            AuthProofOnlySkProtocol::init(rng, sk, &pk, &sk_gen, prover.transcript())?;
 
-        let challenge = transcript.challenge_scalar::<G::ScalarField>(TXN_CHALLENGE_LABEL);
+        let challenge = prover
+            .transcript()
+            .challenge_scalar::<G::ScalarField>(TXN_CHALLENGE_LABEL);
         let auth_proof = auth_protocol.gen_proof(&challenge);
 
-        let partial = partial.gen_proof(&challenge)?;
+        let partial = partial.gen_proof(rng, &challenge, prover, bp_gens)?;
 
         Ok(Self {
             partial,
@@ -342,91 +478,151 @@ impl<G: AffineRepr> RegTxnProof<G> {
         })
     }
 
-    pub fn verify(
+    pub fn verify<R: CryptoRngCore>(
         &self,
+        rng: &mut R,
         pk: &G,
         balance: Balance,
         asset_id: AssetId,
+        counter: NullifierSkGenCounter,
         account_commitment: &FeeAccountStateCommitment<G>,
         nonce: &[u8],
         account_comm_key: impl AccountCommitmentKeyTrait<G>,
-        rmc: Option<&mut RandomizedMultChecker<G>>,
+        pc_gens: &PedersenGens<G>,
+        bp_gens: &BulletproofGens<G>,
+        poseidon_config: &Poseidon2Params<G::ScalarField>,
+        mut rmc: Option<&mut RandomizedMultChecker<G>>,
     ) -> Result<()> {
-        let mut transcript = MerlinTranscript::new(FEE_REG_TXN_LABEL);
-        self.verify_with_given_transcript(
+        let tuple = self.verify_and_return_tuples(
+            rng,
             pk,
             balance,
             asset_id,
+            counter,
             account_commitment,
             nonce,
             account_comm_key,
-            &mut transcript,
-            rmc,
-        )
+            pc_gens,
+            bp_gens,
+            poseidon_config,
+            rmc.as_deref_mut(),
+        )?;
+        handle_verification_tuple(tuple, pc_gens, bp_gens, rmc)
     }
 
-    pub fn verify_with_given_transcript(
+    pub fn verify_and_return_tuples<R: CryptoRngCore>(
         &self,
+        rng: &mut R,
         pk: &G,
         balance: Balance,
         asset_id: AssetId,
+        counter: NullifierSkGenCounter,
         account_commitment: &FeeAccountStateCommitment<G>,
         nonce: &[u8],
         account_comm_key: impl AccountCommitmentKeyTrait<G>,
-        mut transcript: &mut MerlinTranscript,
+        pc_gens: &PedersenGens<G>,
+        bp_gens: &BulletproofGens<G>,
+        poseidon_config: &Poseidon2Params<G::ScalarField>,
         mut rmc: Option<&mut RandomizedMultChecker<G>>,
-    ) -> Result<()> {
-        let reduced_acc_comm = self.partial.challenge_contribution(
+    ) -> Result<VerificationTuple<G>> {
+        let mut verifier = Verifier::new(MerlinTranscript::new(FEE_REG_TXN_LABEL));
+        let reduced_acc_comm = self.partial.challenge_contribution_with_verifier(
             pk,
             balance,
             asset_id,
+            counter,
             account_commitment,
             nonce,
-            account_comm_key.clone(),
-            &mut transcript,
+            &account_comm_key,
+            poseidon_config,
+            &mut verifier,
         )?;
+
+        let sk_gen = account_comm_key.sk_gen();
+        self.auth_proof
+            .challenge_contribution(pk, &sk_gen, verifier.transcript())?;
+
+        let challenge = verifier
+            .transcript()
+            .challenge_scalar::<G::ScalarField>(TXN_CHALLENGE_LABEL);
 
         self.auth_proof
-            .challenge_contribution(pk, &account_comm_key.sk_gen(), &mut transcript)?;
+            .verify_given_challenge(pk, &sk_gen, &challenge, rmc.as_deref_mut())?;
 
-        let challenge = transcript.challenge_scalar::<G::ScalarField>(TXN_CHALLENGE_LABEL);
-
-        self.auth_proof.verify_given_challenge(
-            pk,
-            &account_comm_key.sk_gen(),
+        self.partial.verify_with_challenge(
+            reduced_acc_comm,
+            &account_comm_key,
+            pc_gens,
+            bp_gens,
             &challenge,
-            rmc.as_deref_mut(),
+            rmc,
         )?;
 
-        self.partial.verify_with_given_transcript(
-            reduced_acc_comm,
-            account_comm_key,
-            &challenge,
-            rmc.as_deref_mut(),
-        )
+        Ok(verifier.verification_scalars_and_points_with_rng(&self.partial.proof, rng)?)
     }
 
-    pub fn verify_split(
+    pub fn verify_split<R: CryptoRngCore>(
         &self,
+        rng: &mut R,
         pk: &G,
         balance: Balance,
         asset_id: AssetId,
+        counter: NullifierSkGenCounter,
         account_commitment: &FeeAccountStateCommitment<G>,
         nonce: &[u8],
         account_comm_key: impl AccountCommitmentKeyTrait<G>,
+        pc_gens: &PedersenGens<G>,
+        bp_gens: &BulletproofGens<G>,
+        poseidon_config: &Poseidon2Params<G::ScalarField>,
         mut rmc: Option<&mut RandomizedMultChecker<G>>,
     ) -> Result<()> {
-        let mut transcript = MerlinTranscript::new(FEE_REG_TXN_LABEL);
-        let reduced_acc_comm = self.partial.challenge_contribution(
+        let tuple = self.verify_split_and_return_tuples(
+            rng,
             pk,
             balance,
             asset_id,
+            counter,
             account_commitment,
             nonce,
-            account_comm_key.clone(),
-            &mut transcript,
+            account_comm_key,
+            pc_gens,
+            bp_gens,
+            poseidon_config,
+            rmc.as_deref_mut(),
         )?;
-        let challenge_h_v = transcript.challenge_scalar::<G::ScalarField>(TXN_CHALLENGE_LABEL);
+        handle_verification_tuple(tuple, pc_gens, bp_gens, rmc)
+    }
+
+    pub fn verify_split_and_return_tuples<R: CryptoRngCore>(
+        &self,
+        rng: &mut R,
+        pk: &G,
+        balance: Balance,
+        asset_id: AssetId,
+        counter: NullifierSkGenCounter,
+        account_commitment: &FeeAccountStateCommitment<G>,
+        nonce: &[u8],
+        account_comm_key: impl AccountCommitmentKeyTrait<G>,
+        pc_gens: &PedersenGens<G>,
+        bp_gens: &BulletproofGens<G>,
+        poseidon_config: &Poseidon2Params<G::ScalarField>,
+        mut rmc: Option<&mut RandomizedMultChecker<G>>,
+    ) -> Result<VerificationTuple<G>> {
+        let mut verifier = Verifier::new(MerlinTranscript::new(FEE_REG_TXN_LABEL));
+        let reduced_acc_comm = self.partial.challenge_contribution_with_verifier(
+            pk,
+            balance,
+            asset_id,
+            counter,
+            account_commitment,
+            nonce,
+            &account_comm_key,
+            poseidon_config,
+            &mut verifier,
+        )?;
+        let challenge_h_v = verifier
+            .transcript()
+            .challenge_scalar::<G::ScalarField>(TXN_CHALLENGE_LABEL);
 
         let ledger_nonce_v = make_ledger_nonce(&challenge_h_v, nonce)?;
 
@@ -440,14 +636,65 @@ impl<G: AffineRepr> RegTxnProof<G> {
         )?;
 
         let challenge_h_final_v =
-            append_auth_proof_and_get_challenge(&self.auth_proof, &mut transcript)?;
+            append_auth_proof_and_get_challenge(&self.auth_proof, verifier.transcript())?;
 
-        self.partial.verify_with_given_transcript(
+        self.partial.verify_with_challenge(
             reduced_acc_comm,
-            account_comm_key,
+            &account_comm_key,
+            pc_gens,
+            bp_gens,
             &challenge_h_final_v,
             rmc,
         )?;
+
+        Ok(verifier.verification_scalars_and_points_with_rng(&self.partial.proof, rng)?)
+    }
+}
+
+fn ensure_correct_registration_state<G: AffineRepr>(
+    account: &FeeAccountState<G>,
+    counter: NullifierSkGenCounter,
+    rho_randomness: G::ScalarField,
+    poseidon_config: &Poseidon2Params<G::ScalarField>,
+) -> Result<()> {
+    #[cfg(feature = "ignore_prover_input_sanitation")]
+    {
+        let _ = (account, counter, rho_randomness, poseidon_config);
+        return Ok(());
+    }
+
+    #[cfg(not(feature = "ignore_prover_input_sanitation"))]
+    {
+        use ark_ff::Zero;
+        if account.balance() > MAX_FEE_BALANCE {
+            return Err(Error::AmountTooLarge(account.balance()));
+        }
+        if account.rho != account.initial_rho || account.randomness != account.initial_randomness {
+            return Err(Error::RegistrationError(
+                "Registered fee account state must have rho = initial_rho and randomness = initial_randomness"
+                    .to_string(),
+            ));
+        }
+        if account.initial_rho.is_zero() || account.initial_randomness.is_zero() {
+            return Err(Error::RegistrationError(
+                "Registered fee account state must have non-zero initial_rho and initial_randomness"
+                    .to_string(),
+            ));
+        }
+        if account.initial_rho
+            != fee_initial_rho(
+                &account.pk,
+                account.asset_id(),
+                counter,
+                rho_randomness,
+                poseidon_config,
+            )?
+        {
+            return Err(Error::RegistrationError(
+                "Registered fee account state must have initial_rho = Poseidon2(rho_randomness, fee_rho_context)"
+                    .to_string(),
+            ));
+        }
         Ok(())
     }
 }
@@ -3910,7 +4157,7 @@ where
     let t_bp = SchnorrCommitment::new(
         &bp_gens_vec_for_randomness_relations(pc_gens, bp_gens),
         vec![
-            comm_blinding,
+            G0::ScalarField::rand(rng),
             blindings.initial_rho_blinding,
             blindings.old_rho_blinding,
             blindings.new_rho_blinding,
@@ -4126,12 +4373,15 @@ pub mod tests {
 
     use super::*;
     use crate::account::tests::setup_gens_new;
-    use crate::account_registration::tests::setup_comm_key;
+    use crate::account_registration::tests::{setup_comm_key, test_params_for_poseidon2};
     use crate::keys::VerKey;
     use crate::keys::keygen_sig;
+    use crate::poseidon_impls::poseidon_2::Poseidon_hash_2_simple;
     use crate::util::{add_verification_tuples_batches_to_rmc, batch_verify_bp, verify_rmc};
+    use crate::util::{handle_verification_tuple, make_ledger_nonce};
     use ark_ec_divisors::curves::{pallas::PallasParams, vesta::VestaParams};
     use curve_tree_relations::curve_tree::CurveTree;
+    use dock_crypto_utils::randomized_mult_checker::RandomizedMultChecker;
     use polymesh_dart_common::MAX_FEE_BALANCE;
     use std::time::Instant;
 
@@ -4141,13 +4391,35 @@ pub mod tests {
     type F0 = ark_pallas::Fr;
     type F1 = ark_vesta::Fr;
 
-    pub fn new_fee_account<R: CryptoRngCore, G: AffineRepr>(
+    pub fn new_fee_account<R: CryptoRngCore, G: AffineRepr<ScalarField = F0>>(
         rng: &mut R,
         asset_id: AssetId,
         pk: VerKey<G>,
         balance: Balance,
     ) -> FeeAccountState<G> {
-        FeeAccountState::new(rng, pk.0, balance, asset_id).unwrap()
+        new_fee_account_with_rho_randomness(rng, asset_id, pk, balance, 0).0
+    }
+
+    /// Returns `(FeeAccountState, rho_randomness)` for `counter`.
+    pub fn new_fee_account_with_rho_randomness<
+        R: CryptoRngCore,
+        G: AffineRepr<ScalarField = F0>,
+    >(
+        rng: &mut R,
+        asset_id: AssetId,
+        pk: VerKey<G>,
+        balance: Balance,
+        counter: NullifierSkGenCounter,
+    ) -> (FeeAccountState<G>, F0) {
+        FeeAccountState::new(
+            rng,
+            pk.0,
+            balance,
+            asset_id,
+            counter,
+            test_params_for_poseidon2(),
+        )
+        .unwrap()
     }
 
     #[test]
@@ -4169,7 +4441,52 @@ pub mod tests {
 
         fee_account.commit(&account_comm_key).unwrap();
 
-        assert!(FeeAccountState::new(&mut rng, pk_i.0, MAX_FEE_BALANCE + 1, asset_id).is_err());
+        assert!(
+            FeeAccountState::new(
+                &mut rng,
+                pk_i.0,
+                MAX_FEE_BALANCE + 1,
+                asset_id,
+                0,
+                test_params_for_poseidon2()
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn fee_rho_context_binds_pk_asset_id_counter() {
+        let mut rng = rand::thread_rng();
+        let account_comm_key = setup_comm_key(b"testing");
+        let params = test_params_for_poseidon2();
+        let (_, pk_1) = keygen_sig::<_, PallasA>(&mut rng, account_comm_key.sk_gen());
+        let (_, pk_2) = keygen_sig::<_, PallasA>(&mut rng, account_comm_key.sk_gen());
+
+        let ctx = fee_rho_context(&pk_1.0, 1, 0).unwrap();
+        assert_eq!(ctx, fee_rho_context(&pk_1.0, 1, 0).unwrap());
+        assert_ne!(ctx, fee_rho_context(&pk_2.0, 1, 0).unwrap());
+        assert_ne!(ctx, fee_rho_context(&pk_1.0, 2, 0).unwrap());
+        assert_ne!(ctx, fee_rho_context(&pk_1.0, 1, 1).unwrap());
+        assert!(fee_rho_context(&PallasA::zero(), 1, 0).is_err());
+
+        // Same rho_randomness under a different key gives a different initial_rho
+        let rho_randomness = F0::rand(&mut rng);
+        let rho_1 = fee_initial_rho(&pk_1.0, 1, 0, rho_randomness, params).unwrap();
+        let rho_2 = fee_initial_rho(&pk_2.0, 1, 0, rho_randomness, params).unwrap();
+        assert_ne!(rho_1, rho_2);
+        assert_eq!(
+            rho_1,
+            Poseidon_hash_2_simple(rho_randomness, ctx, params).unwrap()
+        );
+
+        let (state, rr) =
+            new_fee_account_with_rho_randomness::<_, PallasA>(&mut rng, 1, pk_1.clone(), 10, 0);
+        assert_eq!(
+            state.initial_rho,
+            fee_initial_rho(&pk_1.0, 1, 0, rr, params).unwrap()
+        );
+        assert_eq!(state.rho, state.initial_rho);
+        assert_eq!(state.randomness, state.initial_randomness);
     }
 
     #[test]
@@ -4177,39 +4494,172 @@ pub mod tests {
         // Single-party (non-split) registration: one prover builds the whole RegTxnProof and the verifier accepts it. The _parallel/_sequential siblings split this across host + Ledger.
         let mut rng = rand::thread_rng();
 
-        let account_comm_key = setup_comm_key(b"testing");
+        let (account_tree_params, account_comm_key, _) = setup_gens_new::<512>(b"testing");
+        let pc_gens = account_tree_params.even_parameters.pc_gens();
+        let bp_gens = account_tree_params.even_parameters.bp_gens();
+        let params = test_params_for_poseidon2();
 
         let asset_id = 1;
         let balance = 1000;
+        let counter = 3;
 
         let (sk_i, pk_i) = keygen_sig(&mut rng, account_comm_key.sk_gen());
 
-        let fee_account = new_fee_account::<_, PallasA>(&mut rng, asset_id, pk_i, balance);
+        let (fee_account, rho_randomness) = new_fee_account_with_rho_randomness::<_, PallasA>(
+            &mut rng, asset_id, pk_i, balance, counter,
+        );
         let fee_account_comm = fee_account.commit(&account_comm_key).unwrap();
 
         let nonce = b"test-nonce";
 
+        let clock = Instant::now();
         let reg_proof = RegTxnProof::new(
             &mut rng,
             sk_i.0,
             &fee_account,
             fee_account_comm.clone(),
+            rho_randomness,
+            counter,
             nonce,
             account_comm_key.clone(),
+            pc_gens,
+            bp_gens,
+            params,
         )
         .unwrap();
+        let prover_time = clock.elapsed();
 
-        reg_proof
-            .verify(
-                &pk_i.0,
+        let verify = |proof: &RegTxnProof<PallasA>,
+                      pk: &PallasA,
+                      asset_id: AssetId,
+                      counter: NullifierSkGenCounter,
+                      rmc: Option<&mut RandomizedMultChecker<PallasA>>| {
+            proof.verify(
+                &mut rand::thread_rng(),
+                pk,
                 balance,
                 asset_id,
+                counter,
                 &fee_account_comm,
                 nonce,
-                account_comm_key,
-                None,
+                account_comm_key.clone(),
+                pc_gens,
+                bp_gens,
+                params,
+                rmc,
             )
-            .unwrap();
+        };
+
+        let clock = Instant::now();
+        verify(&reg_proof, &pk_i.0, asset_id, counter, None).unwrap();
+        let verifier_time = clock.elapsed();
+
+        let mut rmc = RandomizedMultChecker::new(F0::rand(&mut rng));
+        verify(&reg_proof, &pk_i.0, asset_id, counter, Some(&mut rmc)).unwrap();
+        rmc.verify().unwrap();
+
+        println!("Proof size = {} bytes", reg_proof.compressed_size());
+        println!("Prover time = {:?}", prover_time);
+        println!("Verifier time = {:?}", verifier_time);
+
+        // A different counter changes the Poseidon2 context
+        assert!(verify(&reg_proof, &pk_i.0, asset_id, counter + 1, None).is_err());
+        // A different asset id changes the context and the reduced commitment
+        assert!(verify(&reg_proof, &pk_i.0, asset_id + 1, counter, None).is_err());
+        let (_, pk_other) = keygen_sig::<_, PallasA>(&mut rng, account_comm_key.sk_gen());
+        assert!(verify(&reg_proof, &pk_other.0, asset_id, counter, None).is_err());
+
+        // A response map of the wrong size is an error, not a panic
+        let mut bad = reg_proof.clone();
+        bad.partial.resp_comm_rho_bp.responses.remove(&1);
+        assert!(verify(&bad, &pk_i.0, asset_id, counter, None).is_err());
+        let mut bad = reg_proof.clone();
+        bad.partial
+            .resp_comm_rho_bp
+            .responses
+            .insert(2, F0::rand(&mut rng));
+        assert!(verify(&bad, &pk_i.0, asset_id, counter, None).is_err());
+        let mut bad = reg_proof.clone();
+        bad.partial
+            .resp_comm_rho_bp
+            .responses
+            .insert(1, F0::rand(&mut rng));
+        assert!(verify(&bad, &pk_i.0, asset_id, counter, None).is_err());
+        let mut bad = reg_proof.clone();
+        bad.partial.comm_rho_bp = PallasA::rand(&mut rng);
+        assert!(verify(&bad, &pk_i.0, asset_id, counter, None).is_err());
+    }
+
+    #[test]
+    fn fee_account_registration_rejects_unbound_initial_rho() {
+        // A registered `initial_rho` must be `Poseidon2(rho_randomness, fee_rho_context(pk, asset_id, counter))`. The related-rho attack registers `initial_rho' = initial_rho^m` of a victim account.
+        let mut rng = rand::thread_rng();
+        let (account_tree_params, account_comm_key, _) = setup_gens_new::<512>(b"testing");
+        let pc_gens = account_tree_params.even_parameters.pc_gens();
+        let bp_gens = account_tree_params.even_parameters.bp_gens();
+        let params = test_params_for_poseidon2();
+        let asset_id = 1;
+        let balance = 1000;
+        let counter = 0;
+
+        let (_, pk_v) = keygen_sig(&mut rng, account_comm_key.sk_gen());
+        let (victim, _) =
+            new_fee_account_with_rho_randomness::<_, PallasA>(&mut rng, asset_id, pk_v, 0, 0);
+
+        let (sk_a, pk_a) = keygen_sig::<_, PallasA>(&mut rng, account_comm_key.sk_gen());
+        let related_rho = victim.initial_rho * victim.initial_rho;
+        let attacker_randomness = F0::rand(&mut rng);
+        let attacker = FeeAccountState {
+            pk: pk_a.0,
+            balance,
+            asset_id,
+            initial_rho: related_rho,
+            initial_randomness: attacker_randomness,
+            rho: related_rho,
+            randomness: attacker_randomness,
+        };
+        let attacker_comm = attacker.commit(&account_comm_key).unwrap();
+
+        let rho_randomness = F0::rand(&mut rng);
+        let res = RegTxnProof::new(
+            &mut rng,
+            sk_a.0,
+            &attacker,
+            attacker_comm.clone(),
+            rho_randomness,
+            counter,
+            b"nonce",
+            account_comm_key.clone(),
+            pc_gens,
+            bp_gens,
+            params,
+        );
+
+        #[cfg(not(feature = "ignore_prover_input_sanitation"))]
+        assert!(res.is_err());
+
+        #[cfg(feature = "ignore_prover_input_sanitation")]
+        {
+            let proof = res.unwrap();
+            assert!(
+                proof
+                    .verify(
+                        &mut rng,
+                        &pk_a.0,
+                        balance,
+                        asset_id,
+                        counter,
+                        &attacker_comm,
+                        b"nonce",
+                        account_comm_key.clone(),
+                        pc_gens,
+                        bp_gens,
+                        params,
+                        None,
+                    )
+                    .is_err()
+            );
+        }
     }
 
     #[test]
@@ -4220,11 +4670,16 @@ pub mod tests {
         // Verifier replicates each side's transcript independently.
 
         let mut rng = rand::thread_rng();
-        let account_comm_key = setup_comm_key(b"testing");
+        let (account_tree_params, account_comm_key, _) = setup_gens_new::<512>(b"testing");
+        let pc_gens = account_tree_params.even_parameters.pc_gens();
+        let bp_gens = account_tree_params.even_parameters.bp_gens();
+        let params = test_params_for_poseidon2();
         let asset_id = 1;
         let balance = 1000;
+        let counter = 0;
         let (sk, pk) = keygen_sig(&mut rng, account_comm_key.sk_gen());
-        let fee_account = new_fee_account::<_, PallasA>(&mut rng, asset_id, pk, balance);
+        let (fee_account, rho_randomness) =
+            new_fee_account_with_rho_randomness::<_, PallasA>(&mut rng, asset_id, pk, balance, 0);
         let fee_account_comm = fee_account.commit(&account_comm_key).unwrap();
         let nonce = b"test-nonce";
 
@@ -4233,8 +4688,13 @@ pub mod tests {
             &mut rng,
             &fee_account,
             fee_account_comm.clone(),
+            rho_randomness,
+            counter,
             nonce,
             account_comm_key.clone(),
+            pc_gens,
+            bp_gens,
+            params,
         )
         .unwrap();
 
@@ -4259,29 +4719,39 @@ pub mod tests {
 
         //  Verify each side with its own independent challenge
         // recreate host transcript, derive challenge_h, verify partial
-        let mut verifier_transcript = MerlinTranscript::new(FEE_REG_TXN_LABEL);
+        let mut verifier = Verifier::new(MerlinTranscript::new(FEE_REG_TXN_LABEL));
         let reduced_acc_comm = reg_proof
             .partial
-            .challenge_contribution(
+            .challenge_contribution_with_verifier(
                 &pk.0,
                 balance,
                 asset_id,
+                counter,
                 &fee_account_comm,
                 nonce,
-                account_comm_key.clone(),
-                &mut verifier_transcript,
+                &account_comm_key,
+                params,
+                &mut verifier,
             )
             .unwrap();
-        let challenge_h_v = verifier_transcript.challenge_scalar::<F0>(TXN_CHALLENGE_LABEL);
+        let challenge_h_v = verifier
+            .transcript()
+            .challenge_scalar::<F0>(TXN_CHALLENGE_LABEL);
         reg_proof
             .partial
-            .verify_with_given_transcript(
+            .verify_with_challenge(
                 reduced_acc_comm,
-                account_comm_key.clone(),
+                &account_comm_key,
+                pc_gens,
+                bp_gens,
                 &challenge_h_v,
                 None,
             )
             .unwrap();
+        let tuple = verifier
+            .verification_scalars_and_points_with_rng(&reg_proof.partial.proof, &mut rng)
+            .unwrap();
+        handle_verification_tuple(tuple, pc_gens, bp_gens, None).unwrap();
 
         // Verify auth: uses its own AUTH_TXN_LABEL transcript
         let verify_auth = |commitment: &PallasA, txn_type: &DeviceTxnType| {
@@ -4359,38 +4829,40 @@ pub mod tests {
         // Verifier replicates: derive partial challenge, verify partial; then verify auth with same nonce.
 
         let mut rng = rand::thread_rng();
-        let account_comm_key = setup_comm_key(b"testing");
+        let (account_tree_params, account_comm_key, _) = setup_gens_new::<512>(b"testing");
+        let pc_gens = account_tree_params.even_parameters.pc_gens();
+        let bp_gens = account_tree_params.even_parameters.bp_gens();
+        let params = test_params_for_poseidon2();
         let asset_id = 1;
         let balance = 1000;
+        let counter = 0;
         let (sk, pk) = keygen_sig(&mut rng, account_comm_key.sk_gen());
-        let fee_account = new_fee_account::<_, PallasA>(&mut rng, asset_id, pk, balance);
+        let (fee_account, rho_randomness) =
+            new_fee_account_with_rho_randomness::<_, PallasA>(&mut rng, asset_id, pk, balance, 0);
         let fee_account_comm = fee_account.commit(&account_comm_key).unwrap();
         let nonce = b"test-nonce";
 
         //  Host builds its partial partial protocol, derives partial challenge
-        let mut host_transcript = MerlinTranscript::new(FEE_REG_TXN_LABEL);
-        let partial_proto = RegTxnProofWithoutSkProtocol::init_with_given_transcript(
+        let (partial_proto, mut prover) = RegTxnProofWithoutSkProtocol::init(
             &mut rng,
             &fee_account,
             fee_account_comm.clone(),
+            rho_randomness,
+            counter,
             nonce,
             account_comm_key.clone(),
-            &mut host_transcript,
+            pc_gens,
+            bp_gens,
+            params,
         )
         .unwrap();
-        let challenge_h = host_transcript.challenge_scalar::<F0>(TXN_CHALLENGE_LABEL);
+        let challenge_h = prover
+            .transcript()
+            .challenge_scalar::<F0>(TXN_CHALLENGE_LABEL);
 
         // Host sends challenge_h to Ledger
         // Ledger creates auth proof with nonce = challenge_h_bytes + original_nonce
-        let mut challenge_h_bytes = Vec::new();
-        challenge_h
-            .serialize_compressed(&mut challenge_h_bytes)
-            .unwrap();
-        let ledger_nonce: Vec<u8> = challenge_h_bytes
-            .iter()
-            .chain(nonce.iter())
-            .copied()
-            .collect();
+        let ledger_nonce = make_ledger_nonce(&challenge_h, nonce).unwrap();
         let sk_gen = account_comm_key.sk_gen();
         let auth_proof = AuthProofOnlySk::new_with_account_commitment(
             &mut rng,
@@ -4404,76 +4876,56 @@ pub mod tests {
         .unwrap();
 
         // Host hashes auth_proof into the transcript to derive an updated challenge
-        let mut auth_proof_bytes = Vec::new();
-        auth_proof
-            .serialize_compressed(&mut auth_proof_bytes)
-            .unwrap();
-        host_transcript.append_message(b"auth-proof", &auth_proof_bytes);
-        let challenge_h_final = host_transcript.challenge_scalar::<F0>(TXN_CHALLENGE_LABEL);
+        let challenge_h_final: F0 =
+            append_auth_proof_and_get_challenge(&auth_proof, prover.transcript()).unwrap();
 
-        let partial = partial_proto.gen_proof(&challenge_h_final).unwrap();
+        let partial = partial_proto
+            .gen_proof(&mut rng, &challenge_h_final, prover, bp_gens)
+            .unwrap();
 
         let reg_proof = RegTxnProof {
             partial,
             auth_proof,
         };
 
-        //  derive partial challenge, verify partial; verify auth with ledger nonce
-        let mut verifier_transcript = MerlinTranscript::new(FEE_REG_TXN_LABEL);
-        let reduced_acc_comm = reg_proof
-            .partial
-            .challenge_contribution(
+        let verify = |counter: NullifierSkGenCounter| {
+            reg_proof.verify_split(
+                &mut rand::thread_rng(),
                 &pk.0,
                 balance,
                 asset_id,
+                counter,
                 &fee_account_comm,
                 nonce,
                 account_comm_key.clone(),
-                &mut verifier_transcript,
-            )
-            .unwrap();
-        let challenge_h_v = verifier_transcript.challenge_scalar::<F0>(TXN_CHALLENGE_LABEL);
-
-        // Verifier recomputes the ledger nonce from the partial challenge
-        let mut challenge_h_v_bytes = Vec::new();
-        challenge_h_v
-            .serialize_compressed(&mut challenge_h_v_bytes)
-            .unwrap();
-        let ledger_nonce_v: Vec<u8> = challenge_h_v_bytes
-            .iter()
-            .chain(nonce.iter())
-            .copied()
-            .collect();
-        reg_proof
-            .auth_proof
-            .verify_with_account_commitment(
-                pk.0,
-                &fee_account_comm.0,
-                &ledger_nonce_v,
-                &DeviceTxnType::FeeAccountRegistration { asset_id, balance },
-                &sk_gen,
+                pc_gens,
+                bp_gens,
+                params,
                 None,
             )
-            .unwrap();
+        };
+        verify(counter).unwrap();
+        assert!(verify(counter + 1).is_err());
 
-        // Verifier hashes auth_proof into the transcript to derive the updated challenge
-        let mut auth_proof_bytes_v = Vec::new();
-        reg_proof
-            .auth_proof
-            .serialize_compressed(&mut auth_proof_bytes_v)
-            .unwrap();
-        verifier_transcript.append_message(b"auth-proof", &auth_proof_bytes_v);
-        let challenge_h_final_v = verifier_transcript.challenge_scalar::<F0>(TXN_CHALLENGE_LABEL);
-
-        reg_proof
-            .partial
-            .verify_with_given_transcript(
-                reduced_acc_comm,
-                account_comm_key.clone(),
-                &challenge_h_final_v,
-                None,
-            )
-            .unwrap();
+        // The solo verifier does not accept a split proof
+        assert!(
+            reg_proof
+                .verify(
+                    &mut rng,
+                    &pk.0,
+                    balance,
+                    asset_id,
+                    counter,
+                    &fee_account_comm,
+                    nonce,
+                    account_comm_key.clone(),
+                    pc_gens,
+                    bp_gens,
+                    params,
+                    None,
+                )
+                .is_err()
+        );
     }
 
     #[test]
@@ -5924,69 +6376,121 @@ pub mod tests {
         use ark_ff::FftField;
         let mut rng = rand::thread_rng();
         let account_comm_key = setup_comm_key(b"testing");
+        let params = test_params_for_poseidon2();
         let asset_id = 1;
         let balance = 1000;
+        let counter = 2;
         let (_, pk) = keygen_sig(&mut rng, account_comm_key.sk_gen());
 
-        let compute = |account: &FeeAccountState<PallasA>, balance: Balance| {
+        let compute = |balance: Balance,
+                       counter: NullifierSkGenCounter,
+                       randomness: F0,
+                       rho_randomness: F0| {
             fee_registration_account_commitment(
                 &pk.0,
                 asset_id,
                 balance,
-                account.initial_rho,
-                account.initial_randomness,
+                counter,
+                randomness,
+                rho_randomness,
+                params,
                 &PALLAS_FR_SMOOTH_ORDER,
                 &account_comm_key,
             )
         };
-        let with_initial = |rho: F0, randomness: F0| {
-            let mut account = new_fee_account::<_, PallasA>(
-                &mut rand::thread_rng(),
-                asset_id,
-                pk.clone(),
-                balance,
-            );
-            account.initial_rho = rho;
-            account.rho = rho;
-            account.initial_randomness = randomness;
-            account.randomness = randomness;
-            account
-        };
 
         // Equals the commitment of a new fee account.
-        let account = new_fee_account::<_, PallasA>(&mut rng, asset_id, pk.clone(), balance);
+        let (account, rho_randomness) = new_fee_account_with_rho_randomness::<_, PallasA>(
+            &mut rng,
+            asset_id,
+            pk.clone(),
+            balance,
+            counter,
+        );
         let comm = account.commit(&account_comm_key).unwrap();
-        assert_eq!(compute(&account, balance).unwrap(), comm);
+        let randomness = account.initial_randomness;
+        assert_eq!(
+            compute(balance, counter, randomness, rho_randomness).unwrap(),
+            comm
+        );
 
-        // `initial_rho` of small order repeats the nullifier sequence.
-        let s = F0::rand(&mut rng);
-        for rho in [
-            F0::from(0u8),
-            F0::from(1u8),
-            -F0::from(1u8),
-            F0::TWO_ADIC_ROOT_OF_UNITY,
-        ] {
-            assert!(compute(&with_initial(rho, s), balance).is_err());
-        }
         // `initial_randomness` of small order repeats the blinding sequence.
-        let rho = F0::rand(&mut rng);
         for s in [
             F0::from(0u8),
             F0::from(1u8),
             -F0::from(1u8),
             F0::TWO_ADIC_ROOT_OF_UNITY,
         ] {
-            assert!(compute(&with_initial(rho, s), balance).is_err());
+            assert!(compute(balance, counter, s, rho_randomness).is_err());
         }
 
-        // Differs from the commitment of a state with another balance or a `rho` that isn't `initial_rho`.
-        assert_ne!(compute(&account, balance + 1).unwrap(), comm);
+        // Differs from the commitment of a state with another balance, counter, `rho_randomness` or a `rho` that isn't `initial_rho`.
+        assert_ne!(
+            compute(balance + 1, counter, randomness, rho_randomness).unwrap(),
+            comm
+        );
+        assert_ne!(
+            compute(balance, counter + 1, randomness, rho_randomness).unwrap(),
+            comm
+        );
+        assert_ne!(
+            compute(balance, counter, randomness, F0::rand(&mut rng)).unwrap(),
+            comm
+        );
         let mut rho_not_initial = account.clone();
         rho_not_initial.rho += F0::from(1u8);
-        assert_ne!(
-            compute(&account, balance).unwrap(),
-            rho_not_initial.commit(&account_comm_key).unwrap()
+        assert_ne!(comm, rho_not_initial.commit(&account_comm_key).unwrap());
+    }
+
+    #[cfg(all(
+        feature = "nightly_mocking_tests",
+        not(feature = "ignore_prover_input_sanitation")
+    ))]
+    #[test]
+    fn fee_registration_device_check_rejects_small_order_initial_rho() {
+        // `initial_rho` of small order repeats the nullifier sequence. `new_given_randomness` is mocked to return it.
+        use ark_ff::FftField;
+        use mocktopus::mocking::{MockResult, Mockable};
+        let mut rng = rand::thread_rng();
+        let account_comm_key = setup_comm_key(b"testing");
+        let params = test_params_for_poseidon2();
+        let (asset_id, balance, counter) = (1, 1000, 0);
+        let (_, pk) = keygen_sig(&mut rng, account_comm_key.sk_gen());
+        let (account, rho_randomness) = new_fee_account_with_rho_randomness::<_, PallasA>(
+            &mut rng,
+            asset_id,
+            pk.clone(),
+            balance,
+            counter,
         );
+
+        for rho in [
+            F0::from(0u8),
+            F0::from(1u8),
+            -F0::from(1u8),
+            F0::TWO_ADIC_ROOT_OF_UNITY,
+        ] {
+            let mut state = account.clone();
+            state.initial_rho = rho;
+            state.rho = rho;
+            FeeAccountState::<PallasA>::new_given_randomness
+                .mock_safe(move |_, _, _, _, _, _, _| MockResult::Return(Ok(state.clone())));
+            let res = fee_registration_account_commitment(
+                &pk.0,
+                asset_id,
+                balance,
+                counter,
+                account.initial_randomness,
+                rho_randomness,
+                params,
+                &PALLAS_FR_SMOOTH_ORDER,
+                &account_comm_key,
+            );
+            FeeAccountState::<PallasA>::new_given_randomness.clear_mock();
+            assert!(
+                matches!(res, Err(Error::ProofGenerationError(ref m)) if m.contains("initial_rho"))
+            );
+        }
     }
 
     #[test]
@@ -6246,31 +6750,50 @@ pub mod tests {
         #[test]
         fn fee_account_registration_rejects_out_of_range_balance() {
             let mut rng = rand::thread_rng();
-            let account_comm_key = setup_comm_key(b"testing");
+            let (account_tree_params, account_comm_key, _) = setup_gens_new::<512>(b"testing");
+            let pc_gens = account_tree_params.even_parameters.pc_gens();
+            let bp_gens = account_tree_params.even_parameters.bp_gens();
+            let params = test_params_for_poseidon2();
             let asset_id = 1;
             let nonce = b"test-nonce";
             let bad_balance = MAX_FEE_BALANCE + 1;
 
             let (sk_i, pk_i) = keygen_sig(&mut rng, account_comm_key.sk_gen());
-            let account = new_fee_account::<_, PallasA>(&mut rng, asset_id, pk_i, bad_balance);
+            let (account, rho_randomness) = new_fee_account_with_rho_randomness::<_, PallasA>(
+                &mut rng,
+                asset_id,
+                pk_i,
+                bad_balance,
+                0,
+            );
             let account_comm = account.commit(&account_comm_key).unwrap();
             let reg_proof = RegTxnProof::new(
                 &mut rng,
                 sk_i.0,
                 &account,
                 account_comm.clone(),
+                rho_randomness,
+                0,
                 nonce,
                 account_comm_key.clone(),
+                pc_gens,
+                bp_gens,
+                params,
             )
             .unwrap();
 
             let res = reg_proof.verify(
+                &mut rng,
                 &pk_i.0,
                 bad_balance,
                 asset_id,
+                0,
                 &account_comm,
                 nonce,
                 account_comm_key,
+                pc_gens,
+                bp_gens,
+                params,
                 None,
             );
             assert!(matches!(res, Err(Error::AmountTooLarge(_))));
@@ -6778,39 +7301,62 @@ pub mod tests {
             // The registration proof opens `rho` and `initial_rho` with one response, and the same for
             // the randomness, so a registered state with `rho != initial_rho` is rejected.
             let mut rng = rand::thread_rng();
-            let account_comm_key = setup_comm_key(b"testing");
+            let (account_tree_params, account_comm_key, _) = setup_gens_new::<512>(b"testing");
+            let pc_gens = account_tree_params.even_parameters.pc_gens();
+            let bp_gens = account_tree_params.even_parameters.bp_gens();
+            let params = test_params_for_poseidon2();
             let asset_id = 1;
             let balance = 1000;
             let nonce = b"test-nonce";
             let (sk, pk) = keygen_sig(&mut rng, account_comm_key.sk_gen());
 
-            let mut bad_rho =
-                new_fee_account::<_, PallasA>(&mut rng, asset_id, pk.clone(), balance);
+            let (mut bad_rho, rr_1) = new_fee_account_with_rho_randomness::<_, PallasA>(
+                &mut rng,
+                asset_id,
+                pk.clone(),
+                balance,
+                0,
+            );
             bad_rho.rho += F0::from(1u8);
-            let mut bad_randomness =
-                new_fee_account::<_, PallasA>(&mut rng, asset_id, pk.clone(), balance);
+            let (mut bad_randomness, rr_2) = new_fee_account_with_rho_randomness::<_, PallasA>(
+                &mut rng,
+                asset_id,
+                pk.clone(),
+                balance,
+                0,
+            );
             bad_randomness.randomness += F0::from(1u8);
 
-            for account in [bad_rho, bad_randomness] {
+            for (account, rho_randomness) in [(bad_rho, rr_1), (bad_randomness, rr_2)] {
                 let comm = account.commit(&account_comm_key).unwrap();
                 let proof = RegTxnProof::new(
                     &mut rng,
                     sk.0,
                     &account,
                     comm.clone(),
+                    rho_randomness,
+                    0,
                     nonce,
                     account_comm_key.clone(),
+                    pc_gens,
+                    bp_gens,
+                    params,
                 )
                 .unwrap();
                 assert!(
                     proof
                         .verify(
+                            &mut rng,
                             &pk.0,
                             balance,
                             asset_id,
+                            0,
                             &comm,
                             nonce,
                             account_comm_key.clone(),
+                            pc_gens,
+                            bp_gens,
+                            params,
                             None,
                         )
                         .is_err()

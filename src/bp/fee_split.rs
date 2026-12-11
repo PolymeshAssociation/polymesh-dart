@@ -1,5 +1,5 @@
 use ark_std::string::ToString;
-use bulletproofs::r1cs::ConstraintSystem;
+use bulletproofs::r1cs::{ConstraintSystem, Prover};
 use rand_core::{CryptoRng, RngCore};
 
 use dock_crypto_utils::transcript::{MerlinTranscript, Transcript};
@@ -64,8 +64,9 @@ pub(crate) type BPFeePaymentSplitProof<C> = bp_fee_account::FeePaymentSplitProof
 
 pub struct FeeRegHostProtocol {
     account_state: FeeAccountState,
+    counter: NullifierSkGenCounter,
     protocol: BPRegTxnProofWithoutSkProtocol,
-    transcript: MerlinTranscript,
+    prover: Prover<'static, MerlinTranscript, PallasA>,
 }
 
 impl FeeRegHostProtocol {
@@ -73,6 +74,7 @@ impl FeeRegHostProtocol {
         rng: &mut R,
         pk: &AccountPublicKey,
         account_state: &FeeAccountAssetState,
+        rho_randomness: PallasScalar,
         counter: NullifierSkGenCounter,
         nonce: &[u8],
     ) -> Result<(Self, FeeAccountRegistrationDeviceRequest), Error> {
@@ -80,12 +82,16 @@ impl FeeRegHostProtocol {
         let account_state = account_state.current_state.clone();
         let (account, commitment) = account_state.bp_state()?;
         let gens = dart_gens();
+        let params = poseidon_params();
+        let tree_params = FeeAccountTreeConfig::parameters();
         let device_commitment = fee_registration_account_commitment(
             &pk_affine,
             account.asset_id(),
             account.balance(),
-            account.initial_rho,
+            counter,
             account.initial_randomness,
+            rho_randomness,
+            &params.params,
             &PALLAS_FR_SMOOTH_ORDER,
             &gens.account_comm_key(),
         )?;
@@ -95,17 +101,22 @@ impl FeeRegHostProtocol {
             ));
         }
 
-        let mut transcript = MerlinTranscript::new(bp_fee_account::FEE_REG_TXN_LABEL);
-        let protocol = BPRegTxnProofWithoutSkProtocol::init_with_given_transcript(
+        let (protocol, mut prover) = BPRegTxnProofWithoutSkProtocol::init(
             rng,
             &account,
             commitment,
+            rho_randomness,
+            counter,
             nonce,
             gens.account_comm_key(),
-            &mut transcript,
+            tree_params.even_parameters.pc_gens(),
+            tree_params.even_parameters.bp_gens(),
+            &params.params,
         )?;
 
-        let challenge_h = transcript.challenge_scalar::<PallasScalar>(TXN_CHALLENGE_LABEL);
+        let challenge_h = prover
+            .transcript()
+            .challenge_scalar::<PallasScalar>(TXN_CHALLENGE_LABEL);
         let challenge_h_bytes = serialize_challenge(&challenge_h)?;
 
         let device_request = FeeAccountRegistrationDeviceRequest {
@@ -121,24 +132,32 @@ impl FeeRegHostProtocol {
 
         Ok((
             Self {
-                protocol,
-                transcript,
                 account_state,
+                counter,
+                protocol,
+                prover,
             },
             device_request,
         ))
     }
 
-    pub fn finish<T: DartLimits>(
+    pub fn finish<R: RngCore + CryptoRng, T: DartLimits>(
         mut self,
+        rng: &mut R,
         device_response: &FeeAccountRegistrationDeviceResponse,
     ) -> Result<FeeAccountRegistrationProof<T>, Error> {
         let auth_proof = device_response.0.0.decode()?;
 
         let challenge_h_final =
-            append_auth_proof_and_get_challenge(&auth_proof, &mut self.transcript)?;
+            append_auth_proof_and_get_challenge(&auth_proof, self.prover.transcript())?;
 
-        let partial = self.protocol.gen_proof(&challenge_h_final)?;
+        let tree_params = FeeAccountTreeConfig::parameters();
+        let partial = self.protocol.gen_proof(
+            rng,
+            &challenge_h_final,
+            self.prover,
+            tree_params.even_parameters.bp_gens(),
+        )?;
         let bp_proof = BPRegTxnProof {
             partial,
             auth_proof,
@@ -148,6 +167,7 @@ impl FeeRegHostProtocol {
             account: self.account_state.pk,
             asset_id: self.account_state.asset_id,
             amount: self.account_state.balance,
+            counter: self.counter,
             account_state_commitment: self.account_state.commitment()?,
             inner: BoundedCanonical::wrap(&bp_proof)?,
         })

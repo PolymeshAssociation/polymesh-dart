@@ -13,6 +13,7 @@ use polymesh_dart_bp::account::state::AccountCommitmentKeyTrait;
 use polymesh_dart_bp::account::state::NUM_GENERATORS;
 use polymesh_dart_bp::fee_account::{FeeAccountState, FeeAccountTopupTxnProof, FeePaymentProof};
 use polymesh_dart_bp::keys::{VerKey, keygen_sig};
+use polymesh_dart_bp::poseidon_impls::poseidon_2::params::pallas::get_poseidon2_params_for_2_1_hashing;
 use polymesh_dart_bp::util::verify_rmc;
 use rand_core::CryptoRngCore;
 
@@ -37,7 +38,10 @@ fn new_fee_account<R: CryptoRngCore>(
     pk: VerKey<PallasA>,
     balance: u64,
 ) -> FeeAccountState<PallasA> {
-    FeeAccountState::new(rng, pk.0, balance, asset_id).unwrap()
+    let params = get_poseidon2_params_for_2_1_hashing().unwrap();
+    FeeAccountState::new(rng, pk.0, balance, asset_id, 0, params)
+        .unwrap()
+        .0
 }
 
 fn create_shared_setup() -> (
