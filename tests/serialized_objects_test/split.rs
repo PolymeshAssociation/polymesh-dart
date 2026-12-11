@@ -33,9 +33,16 @@ type FeeProverTree = ProverCurveTree<FEE_ACCOUNT_TREE_L, FEE_ACCOUNT_TREE_M, Fee
 type AccountProverTree = ProverCurveTree<ACCOUNT_TREE_L, ACCOUNT_TREE_M, AccountTreeConfig>;
 
 fn make_fee_state_and_tree(keys: &AccountKeys) -> (FeeProverTree, FeeAccountAssetState) {
+    let (tree, fee_state, _) = make_fee_state_tree_and_rho_randomness(keys);
+    (tree, fee_state)
+}
+
+fn make_fee_state_tree_and_rho_randomness(
+    keys: &AccountKeys,
+) -> (FeeProverTree, FeeAccountAssetState, PallasScalar) {
     let mut rng = default_rng();
-    let fee_state =
-        FeeAccountAssetState::new(&mut rng, &keys.acct.public, ASSET_ID_1, BALANCE).unwrap();
+    let (fee_state, rho_randomness) =
+        FeeAccountAssetState::new(&mut rng, &keys.acct.public, ASSET_ID_1, BALANCE, 0).unwrap();
     let mut tree = FeeProverTree::new(FEE_ACCOUNT_TREE_HEIGHT).unwrap();
     let leaf = fee_state
         .current_commitment()
@@ -44,7 +51,7 @@ fn make_fee_state_and_tree(keys: &AccountKeys) -> (FeeProverTree, FeeAccountAsse
         .unwrap();
     tree.insert(leaf).unwrap();
     tree.store_root().unwrap();
-    (tree, fee_state)
+    (tree, fee_state, rho_randomness)
 }
 
 fn make_fee_state_and_tree_after_topup(
@@ -147,11 +154,18 @@ fn run_affirmation_split_protocol<F, P>(
 pub fn gen_fee_reg_split() {
     let mut rng = default_rng();
     let keys = alice_keys();
-    let (_, fee_state) = make_fee_state_and_tree(&keys);
+    let (_, fee_state, rho_randomness) = make_fee_state_tree_and_rho_randomness(&keys);
 
     // Host: initialise protocol, send request to device.
-    let (protocol, device_request) =
-        FeeRegHostProtocol::init(&mut rng, &keys.acct.public, &fee_state, 0, IDENTITY).unwrap();
+    let (protocol, device_request) = FeeRegHostProtocol::init(
+        &mut rng,
+        &keys.acct.public,
+        &fee_state,
+        rho_randomness,
+        0,
+        IDENTITY,
+    )
+    .unwrap();
     save_scale_v1(FEE_REG_SPLIT_REQUEST, &device_request);
 
     // Device: receive request, create response, send back to host.
@@ -159,8 +173,8 @@ pub fn gen_fee_reg_split() {
     let device_response = create_fee_account_registration_auth_proof_given_randomness(
         &mut rng,
         &(&keys.acct).into(),
-        fee_state.current_state.initial_rho.decode().unwrap(),
         fee_state.current_state.initial_randomness.decode().unwrap(),
+        rho_randomness,
         &req,
         &DeviceGenerators::from_host(),
     )
@@ -169,14 +183,14 @@ pub fn gen_fee_reg_split() {
 
     // Host: receive response, finish proof.
     let res: FeeAccountRegistrationDeviceResponse = load_scale_v1(FEE_REG_SPLIT_RESPONSE);
-    let proof = protocol.finish::<()>(&res).unwrap();
+    let proof = protocol.finish::<_, ()>(&mut rng, &res).unwrap();
     save_scale_v1(FEE_REG_SPLIT_PROOF, &proof);
 }
 
 #[test]
 fn verify_v1_fee_reg_split() {
     let proof: FeeAccountRegistrationProof = load_scale_v1(FEE_REG_SPLIT_PROOF);
-    proof.verify(IDENTITY).unwrap();
+    proof.verify(IDENTITY, &mut default_rng()).unwrap();
 }
 
 pub fn gen_fee_topup_split() {

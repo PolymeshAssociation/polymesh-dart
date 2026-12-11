@@ -117,14 +117,14 @@ fn account_randomness_persists_across_restart() {
     let fee_again = device.fee_account_randomness(request()).unwrap();
 
     let account = scalars(&account.randomness, &account.rho_randomness);
-    let fee = scalars(&fee.initial_rho, &fee.initial_randomness);
+    let fee = scalars(&fee.randomness, &fee.rho_randomness);
     assert_eq!(
         account,
         scalars(&account_again.randomness, &account_again.rho_randomness)
     );
     assert_eq!(
         fee,
-        scalars(&fee_again.initial_rho, &fee_again.initial_randomness)
+        scalars(&fee_again.randomness, &fee_again.rho_randomness)
     );
     assert_ne!(account, fee);
 
@@ -227,12 +227,13 @@ fn registration_rejects_host_chosen_randomness() {
     assert!(verified.is_err());
 
     let pk = AccountPublicKey::from_affine(pk_aff).unwrap();
-    let fee_state = FeeAccountAssetState::new(&mut rng, &pk, FEE_ASSET_ID, 1000).unwrap();
+    let (fee_state, rho_randomness) =
+        FeeAccountAssetState::new(&mut rng, &pk, FEE_ASSET_ID, 1000, 0).unwrap();
     let (protocol, request) =
-        FeeRegHostProtocol::init(&mut rng, &pk, &fee_state, 0, identity).unwrap();
+        FeeRegHostProtocol::init(&mut rng, &pk, &fee_state, rho_randomness, 0, identity).unwrap();
     let response = device.fee_registration_proof(request).unwrap();
     let verified = protocol
-        .finish::<()>(&response)
-        .and_then(|proof| proof.verify(identity));
+        .finish::<_, ()>(&mut rng, &response)
+        .and_then(|proof| proof.verify(identity, &mut rng));
     assert!(verified.is_err());
 }

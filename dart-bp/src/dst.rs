@@ -206,6 +206,8 @@ define_dsts! {
     FEE_ACCOUNT_COMM_NEW_WITHOUT_SK = b"dart/fee-account/comm-new-without-sk";
     /// Opening of the reduced fee-account commitment at registration (rho, randomness).
     FEE_REG_COMM = b"dart/fee-account/reg-comm";
+    /// Opening of the BP vector commitment to `rho_randomness, initial_rho` at fee-account registration.
+    FEE_REG_BP_RHO = b"dart/fee-account/reg-bp-rho";
     /// PoK of the initial nullifier discrete log for a fee-account state change.
     FEE_NULLIFIER = b"dart/fee-account/nullifier";
     /// Pedersen commitment to the new balance, range-checked, for a fee-account state change.

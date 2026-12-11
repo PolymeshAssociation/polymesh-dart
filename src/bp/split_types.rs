@@ -209,15 +209,15 @@ pub struct AccountRandomnessDeviceResponse {
     pub rho_randomness: WrappedCanonical<PallasScalar>,
 }
 
-/// `(initial_rho, initial_randomness)` of a fee account.
+/// `(randomness, rho_randomness)` of a fee account.
 #[derive(Clone, Encode, Decode)]
 pub struct FeeAccountRandomnessDeviceResponse {
-    pub initial_rho: WrappedCanonical<PallasScalar>,
-    pub initial_randomness: WrappedCanonical<PallasScalar>,
+    pub randomness: WrappedCanonical<PallasScalar>,
+    pub rho_randomness: WrappedCanonical<PallasScalar>,
 }
 
 /// Fee account registration request. The device computes the commitment to a new fee account of
-/// `pk` and the balance and asset id in `txn_type`, with the `(initial_rho, initial_randomness)` it
+/// `pk` and the balance and asset id in `txn_type`, with the `(randomness, rho_randomness)` it
 /// derives from its master seed for that asset id and `counter`, and binds it to its proof.
 #[derive(Clone, Encode, Decode)]
 pub struct FeeAccountRegistrationDeviceRequest {

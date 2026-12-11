@@ -356,8 +356,11 @@ pub const ENC_KEY_DST: &[u8] = b"POLYMESH-DART-V1-ENC-KEY";
 /// `hkdf_to_field` domain for non-fee account `(randomness, rho_randomness)`.
 pub const ACCOUNT_RANDOMNESS_DST: &[u8] = b"POLYMESH-DART-V1-ACCOUNT-RANDOMNESS";
 
-/// `hkdf_to_field` domain for fee account `(initial_rho, initial_randomness)`.
+/// `hkdf_to_field` domain for fee account `(randomness, rho_randomness)`.
 pub const FEE_ACCOUNT_RANDOMNESS_DST: &[u8] = b"POLYMESH-DART-V1-FEE-ACCOUNT-RANDOMNESS";
+
+/// `hash_to_field` domain for the fee account context `fee_rho_context` hashes.
+pub const FEE_RHO_CONTEXT_DST: &[u8] = b"POLYMESH-DART-V1-FEE-ACCOUNT-RHO-CONTEXT";
 
 /// `N` nonzero field elements. The `i`-th is KeyGen of
 /// [draft-irtf-cfrg-bls-signature-05](https://datatracker.ietf.org/doc/html/draft-irtf-cfrg-bls-signature-05#section-2.3)
@@ -478,9 +481,9 @@ impl MasterSeed {
         self.derive_randomness::<G>(ACCOUNT_RANDOMNESS_DST, path, counter_s, asset_id, counter)
     }
 
-    /// Returns `(initial_rho, initial_randomness)` for a fee account, from the same input as
-    /// `derive_account_randomness` under a separate domain. The first output is `initial_rho`, not
-    /// the commitment randomness as in `derive_account_randomness`. Differs from the host's
+    /// Returns `(randomness, rho_randomness)` for a fee account, from the same input as
+    /// `derive_account_randomness` under a separate domain. `randomness` is `initial_randomness`
+    /// and `fee_initial_rho` of `rho_randomness` is `initial_rho`. Differs from the host's
     /// `AccountKeyPair::derive_fee_account_randomness` for the same keys.
     pub fn derive_fee_account_randomness<G: AffineRepr>(
         &self,
