@@ -1,7 +1,7 @@
 use ark_pallas::Projective;
 use dock_crypto_utils::elgamal::Ciphertext;
+use dock_crypto_utils::solve_discrete_log::solve_discrete_log_bsgs_precomputed_batch_large;
 use polymesh_dart_bp::account_registration::powers_of_base;
-use polymesh_dart_bp::discrete_log::solve_discrete_log_precomputed;
 #[cfg(feature = "parallel")]
 use rayon::prelude::*;
 #[cfg(feature = "serde")]
@@ -723,38 +723,44 @@ impl<T: DartLimits> AccountAssetRegistrationProof<T> {
         };
         Ok(Some(WrappedCanonical::wrap(&state)?))
     }
+
+    /// Decrypts the encrypted `rho` and `randomness` with `sk_t` and returns the registration state.
+    pub fn recover_initial_state(
+        &self,
+        sk_t: &EncryptionSecretKey,
+        identity: &[u8],
+    ) -> Result<AccountAssetState, Error> {
+        let escrow = self
+            .get_encrypted_state()?
+            .ok_or(Error::NoTrusteeEscrow)?
+            .decode()?;
+        let (rho, randomness) = escrow.decrypt(sk_t)?;
+        let state = BPAccountState {
+            pk_aff: self.account.acct.get_affine()?,
+            pk_enc: self.account.enc.get_affine()?,
+            id: hash_identity::<PallasScalar>(identity),
+            balance: 0,
+            counter: 0,
+            asset_id: self.asset_id,
+            rho,
+            current_rho: rho * rho,
+            randomness,
+            current_randomness: randomness * randomness,
+        };
+        let recovered = AccountAssetState {
+            current_state: state.try_into()?,
+            pending_state: None,
+        };
+        if recovered.current_commitment()? != self.account_state_commitment {
+            return Err(Error::EscrowCommitmentMismatch);
+        }
+        Ok(recovered)
+    }
 }
 
 #[derive(Clone, Debug, CanonicalSerialize, CanonicalDeserialize)]
 pub struct EncryptedScalar {
     pub ciphertexts: [Ciphertext<PallasA>; ACCOUNT_NUM_CHUNKS],
-}
-
-impl EncryptedScalar {
-    pub fn decrypt(
-        &self,
-        sk: &EncryptionSecretKey,
-        enc_gen: Projective,
-    ) -> Result<PallasScalar, Error> {
-        let max = 1_u64 << ACCOUNT_CHUNK_BITS;
-        let chunks = self
-            .ciphertexts
-            .iter()
-            .enumerate()
-            .map(|(_i, c)| {
-                let e = c.decrypt(&sk.0.0).into_group();
-                solve_discrete_log_precomputed(max, enc_gen, e)
-                    .map(|d| PallasScalar::from(d))
-                    .ok_or(Error::CryptoError("Failed to decrypt scalar".into()))
-            })
-            .collect::<Vec<_>>();
-        let powers = powers_of_base::<PallasScalar, ACCOUNT_CHUNK_BITS, ACCOUNT_NUM_CHUNKS>();
-        let mut reconstructed = PallasScalar::zero();
-        for (i, c) in chunks.into_iter().enumerate() {
-            reconstructed += c? * powers[i];
-        }
-        Ok(reconstructed)
-    }
 }
 
 impl From<BPEncryptedScalar> for EncryptedScalar {
@@ -775,14 +781,28 @@ pub struct EncryptedAccountState {
 }
 
 impl EncryptedAccountState {
-    /// Decrypts the escrowed `(rho, randomness)` pair using the force-transfer secret key.
+    /// Decrypts the escrowed `(rho, randomness)` with the trustee secret key `sk_t`.
     pub fn decrypt(
         &self,
         sk_t: &EncryptionSecretKey,
     ) -> Result<(PallasScalar, PallasScalar), Error> {
         let enc_gen = dart_gens().force_transfer_enc_gen().into_group();
-        let rho = self.rho.decrypt(sk_t, enc_gen)?;
-        let randomness = self.randomness.decrypt(sk_t, enc_gen)?;
-        Ok((rho, randomness))
+        let targets: Vec<Projective> = self
+            .rho
+            .ciphertexts
+            .iter()
+            .chain(self.randomness.ciphertexts.iter())
+            .map(|c| c.decrypt(&sk_t.0.0).into_group())
+            .collect();
+        let max = (1_u64 << ACCOUNT_CHUNK_BITS) - 1;
+        let chunks = solve_discrete_log_bsgs_precomputed_batch_large(max, 0, enc_gen, &targets);
+        let powers = powers_of_base::<PallasScalar, ACCOUNT_CHUNK_BITS, ACCOUNT_NUM_CHUNKS>();
+        let scalar = |offset: usize| -> Result<PallasScalar, Error> {
+            (0..ACCOUNT_NUM_CHUNKS).try_fold(PallasScalar::zero(), |acc, i| {
+                let chunk = chunks[offset + i].ok_or(Error::EscrowChunkNotInRange(offset + i))?;
+                Ok(acc + PallasScalar::from(chunk) * powers[i])
+            })
+        };
+        Ok((scalar(0)?, scalar(ACCOUNT_NUM_CHUNKS)?))
     }
 }

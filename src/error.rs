@@ -104,6 +104,19 @@ pub enum Error {
     #[error("Leg decryption error: {0}")]
     LegDecryptionError(String),
 
+    /// The registration proof escrows no `rho` and `randomness` to a trustee key.
+    #[error("The registration proof has no trustee escrow")]
+    NoTrusteeEscrow,
+
+    /// An escrowed chunk has no discrete log in `[0, 2^ACCOUNT_CHUNK_BITS)`.
+    #[error("Escrowed chunk {0} has no discrete log in range")]
+    EscrowChunkNotInRange(usize),
+
+    /// The state rebuilt from the decrypted escrow and the identity doesn't open the registration
+    /// commitment.
+    #[error("The recovered state doesn't open the registration commitment")]
+    EscrowCommitmentMismatch,
+
     /// The key pair's secret key is zero, its public key is not a valid point, or the secret key
     /// does not match the public key.
     #[error("Inconsistent {key} key pair: {reason}")]

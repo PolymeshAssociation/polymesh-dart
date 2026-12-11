@@ -35,7 +35,8 @@ With $\mathrm{salt} = H(\texttt{"BLS-SIG-KEYGEN-SALT-"})$ and $p$ replaced by th
 | $\mathrm{DST_{sig}}$ | `POLYMESH-DART-V1-SIG-KEY` | $\mathrm{sk}$ |
 | $\mathrm{DST_{enc}}$ | `POLYMESH-DART-V1-ENC-KEY` | $\mathrm{ek}$ |
 | $\mathrm{DST_{acc}}$ | `POLYMESH-DART-V1-ACCOUNT-RANDOMNESS` | $(s, \mathrm{rho\_randomness})$ |
-| $\mathrm{DST_{fee}}$ | `POLYMESH-DART-V1-FEE-ACCOUNT-RANDOMNESS` | $(\rho_0, s_0)$ |
+| $\mathrm{DST_{fee}}$ | `POLYMESH-DART-V1-FEE-ACCOUNT-RANDOMNESS` | $(s_0, \mathrm{rho\_randomness_{fee}})$ |
+| $\mathrm{DST_{fee\_ctx}}$ | `POLYMESH-DART-V1-FEE-ACCOUNT-RHO-CONTEXT` | $\mathrm{ctx}$ (`hash_to_field`) |
 
 ## Account keys
 
@@ -70,10 +71,14 @@ Here $s$ is the commitment randomness of $\mathrm{State}_0$ and $\mathrm{rho\_ra
 For a fee account
 
 $$
-(\rho_0, s_0) = \mathrm{Derive}_2(\mathrm{DST_{fee}}, \mathrm{seed}, \mathrm{info_{rand}})
+(s_0, \mathrm{rho\_randomness_{fee}}) = \mathrm{Derive}_2(\mathrm{DST_{fee}}, \mathrm{seed}, \mathrm{info_{rand}})
 $$
 
-Note that the first output is $\rho_0$ here and $s$ for a regular account.
+$$
+\mathrm{ctx} = \mathrm{hash\_to\_field}(\mathrm{DST_{fee\_ctx}}, \mathrm{AK} \| \mathrm{LE}_{32}(\mathrm{at}) \| \mathrm{LE}_{16}(\mathrm{ctr})), \quad \rho_0 = \mathrm{Poseidon2}(\mathrm{rho\_randomness_{fee}}, \mathrm{ctx})
+$$
+
+$\mathrm{hash\_to\_field}$ is [RFC 9380 Section 5.2](https://www.rfc-editor.org/rfc/rfc9380.html#section-5.2) with `expand_message_xmd` over SHA-256 and one output element, and $\mathrm{AK} = \mathrm{sk} \cdot G_{\mathrm{Aff}}$ is the 32-byte compressed account key.
 
 ## Seed sources
 
@@ -94,14 +99,14 @@ $$
 $$
 
 $$
-(s, \mathrm{rho\_randomness}) = \mathrm{Derive}_2(\mathrm{DST_{acc}}, \mathrm{sk\_bytes}, \mathrm{info_{id}}), \quad (\rho_0, s_0) = \mathrm{Derive}_2(\mathrm{DST_{fee}}, \mathrm{sk\_bytes}, \mathrm{info_{id}})
+(s, \mathrm{rho\_randomness}) = \mathrm{Derive}_2(\mathrm{DST_{acc}}, \mathrm{sk\_bytes}, \mathrm{info_{id}}), \quad (s_0, \mathrm{rho\_randomness_{fee}}) = \mathrm{Derive}_2(\mathrm{DST_{fee}}, \mathrm{sk\_bytes}, \mathrm{info_{id}})
 $$
 
 This gives different values than the seed derivation for the same account. An account opened with it is recoverable from $\mathrm{sk}$ and $\mathrm{id}$, and one opened by the device is recoverable from $\mathrm{seed}$ and $\mathrm{path}$, so whoever opens the account has to record which derivation it used. Making the device derive from $\mathrm{sk}$ as well would make the two agree, at the cost of changing every device-derived value.
 
 ## Test vectors
 
-$\mathrm{seed} = \texttt{0x07}$ repeated 32 times, $\mathrm{path}$ empty, $\mathrm{ctr_s} = 0$, $\mathrm{at} = 5$, $\mathrm{ctr} = 3$. Values are the 32-byte little-endian encodings. Tests `from_master_seed_known_answer` and `derive_account_randomness_known_answer` in [`src/bp/auth_proofs.rs`](../../src/bp/auth_proofs.rs) pin them.
+$\mathrm{seed} = \texttt{0x07}$ repeated 32 times, $\mathrm{path}$ empty, $\mathrm{ctr_s} = 0$, $\mathrm{at} = 5$, $\mathrm{ctr} = 3$. Values are the 32-byte little-endian encodings. Tests `from_master_seed_known_answer`, `derive_account_randomness_known_answer` and `fee_initial_rho_known_answer` in [`src/bp/auth_proofs.rs`](../../src/bp/auth_proofs.rs) pin them. $\mathrm{ctx}$ and $\rho_0$ use $\mathrm{AK} = \mathrm{sk} \cdot G_{\mathrm{Aff}}$.
 
 | Value | Hex |
 |---|---|
@@ -109,5 +114,7 @@ $\mathrm{seed} = \texttt{0x07}$ repeated 32 times, $\mathrm{path}$ empty, $\math
 | $\mathrm{ek}$ | `9900e1bb51bd267c6dfc28b077be5face539354d74bb26b3bed6aea36afaec29` |
 | $s$ | `5b4f1a1081044299a78562ab3b8b4e9a6669f2e3c765557e1d3573993164a514` |
 | $\mathrm{rho\_randomness}$ | `b5e8eaf4f978da5735977141343622d80a0f7a9227a73087c942dcd00c923739` |
-| $\rho_0$ | `d2c669287607e8ca90edb19c5e0a6296c9935db919ce871324ae892a6bc7b837` |
-| $s_0$ | `08171ba37958458c19b91865096cbeb3a3d8373a6905f2e1d65aedab818c3a3f` |
+| $s_0$ | `d2c669287607e8ca90edb19c5e0a6296c9935db919ce871324ae892a6bc7b837` |
+| $\mathrm{rho\_randomness_{fee}}$ | `08171ba37958458c19b91865096cbeb3a3d8373a6905f2e1d65aedab818c3a3f` |
+| $\mathrm{ctx}$ | `01f448e96b70f0269b2cdabc12cc3f785cd8c3b23463e609ee11f2dac0cc443c` |
+| $\rho_0$ | `d8a9ef8cc403b5c0f3e330e47d450b3289014dc453715e66969b6a48197f3f39` |

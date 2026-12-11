@@ -30,6 +30,7 @@ use dock_crypto_utils::randomized_mult_checker::{
 };
 use polymesh_dart_bp::util::{batch_verify_bp_with_rng, serialize_challenge};
 use polymesh_dart_bp::{AUTH_PROOF_LABEL, TXN_CHALLENGE_LABEL, fee_account as bp_fee_account};
+use polymesh_dart_common::NullifierSkGenCounter;
 
 type BPFeeAccountState = bp_fee_account::FeeAccountState<PallasA>;
 type BPFeeAccountStateCommitment = bp_fee_account::FeeAccountStateCommitment<PallasA>;
@@ -99,29 +100,41 @@ pub struct FeeAccountState {
 }
 
 impl FeeAccountState {
+    /// Returns `(FeeAccountState, rho_randomness)` where `rho_randomness` is needed for the registration proof.
     pub fn new<R: RngCore + CryptoRng>(
         rng: &mut R,
         account: &AccountPublicKey,
         asset_id: AssetId,
         balance: Balance,
-    ) -> Result<Self, Error> {
-        let bp_state = BPFeeAccountState::new(rng, account.get_affine()?, balance, asset_id)?;
-        bp_state.try_into()
+        counter: NullifierSkGenCounter,
+    ) -> Result<(Self, PallasScalar), Error> {
+        let (bp_state, rho_randomness) = BPFeeAccountState::new(
+            rng,
+            account.get_affine()?,
+            balance,
+            asset_id,
+            counter,
+            &poseidon_params().params,
+        )?;
+        Ok((bp_state.try_into()?, rho_randomness))
     }
 
     pub fn new_given_randomness(
         account: &AccountPublicKey,
         asset_id: AssetId,
         balance: Balance,
-        initial_rho: PallasScalar,
-        initial_randomness: PallasScalar,
+        counter: NullifierSkGenCounter,
+        randomness: PallasScalar,
+        rho_randomness: PallasScalar,
     ) -> Result<Self, Error> {
         let bp_state = BPFeeAccountState::new_given_randomness(
             account.get_affine()?,
             balance,
             asset_id,
-            initial_rho,
-            initial_randomness,
+            counter,
+            randomness,
+            rho_randomness,
+            &poseidon_params().params,
         )?;
         bp_state.try_into()
     }
@@ -294,32 +307,40 @@ pub struct FeeAccountAssetState {
 }
 
 impl FeeAccountAssetState {
+    /// Returns `(FeeAccountAssetState, rho_randomness)` where `rho_randomness` is needed for the registration proof.
     pub fn new<R: RngCore + CryptoRng>(
         rng: &mut R,
         account: &AccountPublicKey,
         asset_id: AssetId,
         balance: Balance,
-    ) -> Result<Self, Error> {
-        let current_state = FeeAccountState::new(rng, account, asset_id, balance)?;
-        Ok(Self {
-            current_state,
-            pending_state: None,
-        })
+        counter: NullifierSkGenCounter,
+    ) -> Result<(Self, PallasScalar), Error> {
+        let (current_state, rho_randomness) =
+            FeeAccountState::new(rng, account, asset_id, balance, counter)?;
+        Ok((
+            Self {
+                current_state,
+                pending_state: None,
+            },
+            rho_randomness,
+        ))
     }
 
     pub fn new_given_randomness(
         account: &AccountPublicKey,
         asset_id: AssetId,
         balance: Balance,
-        initial_rho: PallasScalar,
-        initial_randomness: PallasScalar,
+        counter: NullifierSkGenCounter,
+        randomness: PallasScalar,
+        rho_randomness: PallasScalar,
     ) -> Result<Self, Error> {
         let current_state = FeeAccountState::new_given_randomness(
             account,
             asset_id,
             balance,
-            initial_rho,
-            initial_randomness,
+            counter,
+            randomness,
+            rho_randomness,
         )?;
         Ok(Self {
             current_state,
@@ -413,6 +434,7 @@ pub struct FeeAccountRegistrationProof<T: DartLimits = ()> {
     pub account: AccountPublicKey,
     pub asset_id: AssetId,
     pub amount: Balance,
+    pub counter: NullifierSkGenCounter,
     pub account_state_commitment: FeeAccountStateCommitment,
 
     pub(crate) inner: BoundedCanonical<bp_fee_account::RegTxnProof<PallasA>, T::MaxInnerProofSize>,
@@ -425,48 +447,98 @@ impl<T: DartLimits> FeeAccountRegistrationProof<T> {
         key: &AccountKeyPair,
         asset_id: AssetId,
         balance: Balance,
+        counter: NullifierSkGenCounter,
         identity: &[u8],
     ) -> Result<(Self, FeeAccountAssetState), Error> {
-        let account_state = FeeAccountAssetState::new(rng, &key.public, asset_id, balance)?;
-        let proof = Self::new_given_state(rng, key, &account_state, identity)?;
+        let (account_state, rho_randomness) =
+            FeeAccountAssetState::new(rng, &key.public, asset_id, balance, counter)?;
+        let proof =
+            Self::new_given_state(rng, key, &account_state, rho_randomness, counter, identity)?;
         Ok((proof, account_state))
     }
 
-    /// Registration proof for `account_state`, e.g. from `AccountKeyPair::fee_account_state`.
+    /// Registration proof for `account_state` with `rho_randomness` and `counter`, e.g. from
+    /// `AccountKeyPair::fee_account_state`.
     pub fn new_given_state<R: RngCore + CryptoRng>(
         rng: &mut R,
         key: &AccountKeyPair,
         account_state: &FeeAccountAssetState,
+        rho_randomness: PallasScalar,
+        counter: NullifierSkGenCounter,
         identity: &[u8],
     ) -> Result<Self, Error> {
-        let (protocol, device_request) =
-            FeeRegHostProtocol::init(rng, &key.public, account_state, 0, identity)?;
+        let (protocol, device_request) = FeeRegHostProtocol::init(
+            rng,
+            &key.public,
+            account_state,
+            rho_randomness,
+            counter,
+            identity,
+        )?;
 
         let device_response = create_fee_account_registration_auth_proof_given_randomness(
             rng,
             &key.into(),
-            account_state.current_state.initial_rho.decode()?,
             account_state.current_state.initial_randomness.decode()?,
+            rho_randomness,
             &device_request,
             &DeviceGenerators::from_dart_gens()?,
         )?;
 
-        protocol.finish(&device_response)
+        protocol.finish(rng, &device_response)
     }
 
-    /// Verifies the account asset registration proof against the provided public key, asset ID, and account state commitment.
-    pub fn verify(&self, identity: &[u8]) -> Result<(), Error> {
+    /// Verifies the fee account registration proof against the provided public key, asset ID, counter and account state commitment.
+    pub fn verify<R: RngCore + CryptoRng>(
+        &self,
+        identity: &[u8],
+        rng: &mut R,
+    ) -> Result<(), Error> {
         let proof = self.inner.decode()?;
-        proof.verify_split(
+        let tree_params = FeeAccountTreeConfig::parameters();
+        RandomizedMultCheckerGuard::new_using_rng(rng).with_err(Error::RMCVerifyError, |rmc| {
+            proof.verify_split(
+                rng,
+                &self.account.get_affine()?,
+                self.amount,
+                self.asset_id,
+                self.counter,
+                &self.account_state_commitment.as_commitment()?,
+                identity,
+                dart_gens().account_comm_key(),
+                tree_params.even_parameters.pc_gens(),
+                tree_params.even_parameters.bp_gens(),
+                &poseidon_params().params,
+                Some(rmc),
+            )?;
+            Ok(())
+        })?;
+        Ok(())
+    }
+
+    /// Verify this registration proof inside a batch of proofs.
+    pub(crate) fn batched_verify<R: RngCore + CryptoRng>(
+        &self,
+        identity: &[u8],
+        rng: &mut R,
+        rmc: &mut RandomizedMultChecker<PallasA>,
+    ) -> Result<VerificationTuple<PallasA>, Error> {
+        let proof = self.inner.decode()?;
+        let tree_params = FeeAccountTreeConfig::parameters();
+        Ok(proof.verify_split_and_return_tuples(
+            rng,
             &self.account.get_affine()?,
             self.amount,
             self.asset_id,
+            self.counter,
             &self.account_state_commitment.as_commitment()?,
             identity,
             dart_gens().account_comm_key(),
-            None,
-        )?;
-        Ok(())
+            tree_params.even_parameters.pc_gens(),
+            tree_params.even_parameters.bp_gens(),
+            &poseidon_params().params,
+            Some(rmc),
+        )?)
     }
 }
 
@@ -495,7 +567,7 @@ impl<T: DartLimits> BatchedFeeAccountRegistrationProof<T> {
     /// Generate a new batched fee account registration proof.
     pub fn new<R: RngCore + CryptoRng>(
         rng: &mut R,
-        registrations: &[(&AccountKeyPair, AssetId, Balance)],
+        registrations: &[(&AccountKeyPair, AssetId, Balance, NullifierSkGenCounter)],
         identity: &[u8],
     ) -> Result<(Self, Vec<FeeAccountAssetState>), Error> {
         let proof_rngs = reseed_rngs(rng, registrations.len());
@@ -506,8 +578,10 @@ impl<T: DartLimits> BatchedFeeAccountRegistrationProof<T> {
         let registrations = registrations.iter().zip(proof_rngs);
 
         let (proofs, states): (Vec<_>, Vec<_>) = registrations
-            .map(|((account, asset_id, balance), mut rng)| {
-                FeeAccountRegistrationProof::new(&mut rng, account, *asset_id, *balance, identity)
+            .map(|((account, asset_id, balance, counter), mut rng)| {
+                FeeAccountRegistrationProof::new(
+                    &mut rng, account, *asset_id, *balance, *counter, identity,
+                )
             })
             .collect::<Result<Vec<_>, Error>>()?
             .into_iter()
@@ -518,13 +592,50 @@ impl<T: DartLimits> BatchedFeeAccountRegistrationProof<T> {
     }
 
     /// Verify the batched fee account registration proofs.
-    pub fn verify(&self, identity: &[u8]) -> Result<(), Error> {
-        #[cfg(feature = "parallel")]
-        let proofs = self.proofs.par_iter();
-        #[cfg(not(feature = "parallel"))]
-        let mut proofs = self.proofs.iter();
+    pub fn verify<R: RngCore + CryptoRng>(
+        &self,
+        identity: &[u8],
+        rng: &mut R,
+    ) -> Result<(), Error> {
+        if self.proofs.len() < 2 {
+            return self
+                .proofs
+                .iter()
+                .try_for_each(|proof| proof.verify(identity, rng));
+        }
 
-        proofs.try_for_each(|proof| proof.verify(identity))
+        #[cfg(feature = "parallel")]
+        let tuples = self
+            .proofs
+            .par_iter()
+            .zip(reseed_rngs(rng, self.proofs.len()))
+            .map(|(proof, mut proof_rng)| {
+                let guard = RandomizedMultCheckerGuard::new_using_rng(&mut proof_rng);
+                guard.with_err(Error::RMCVerifyError, |rmc| {
+                    proof.batched_verify(identity, &mut proof_rng, rmc)
+                })
+            })
+            .collect::<Result<Vec<_>, Error>>()?;
+
+        #[cfg(not(feature = "parallel"))]
+        let tuples = {
+            let guard = RandomizedMultCheckerGuard::new_using_rng(rng);
+            guard.with_err(Error::RMCVerifyError, |rmc| {
+                self.proofs
+                    .iter()
+                    .map(|proof| proof.batched_verify(identity, rng, rmc))
+                    .collect::<Result<Vec<_>, Error>>()
+            })?
+        };
+
+        let tree_params = FeeAccountTreeConfig::parameters();
+        bulletproofs::r1cs::batch_verify_with_rng(
+            tuples,
+            tree_params.even_parameters.pc_gens(),
+            tree_params.even_parameters.bp_gens(),
+            rng,
+        )?;
+        Ok(())
     }
 
     /// Get the number of proofs in the batch.
@@ -1192,8 +1303,8 @@ mod tests {
                 FeeAccountTreeConfig,
             >::new(height)
             .unwrap();
-            let mut state =
-                FeeAccountAssetState::new(&mut rng, &keys.acct.public, 0, 1000).unwrap();
+            let (mut state, _) =
+                FeeAccountAssetState::new(&mut rng, &keys.acct.public, 0, 1000, 0).unwrap();
             let leaf = state.current_commitment().unwrap().as_leaf_value().unwrap();
             tree.insert(leaf).unwrap();
             tree.store_root().unwrap();
@@ -1235,23 +1346,31 @@ mod tests {
         let ctx = b"fee-derived-state";
         let (asset_id, balance, counter) = (FEE_ASSET_ID, 1000, 0);
 
-        let state = keys
+        let (state, rho_randomness) = keys
             .acct
             .fee_account_state(asset_id, balance, counter, ctx)
             .unwrap();
-        let again = keys
+        let (again, _) = keys
             .acct
             .fee_account_state(asset_id, balance, counter, ctx)
             .unwrap();
         assert_eq!(state.current_state, again.current_state);
 
-        let (initial_rho, initial_randomness) = keys
+        let (initial_randomness, derived_rho_randomness) = keys
             .acct
             .derive_fee_account_randomness(ctx, asset_id, counter)
             .unwrap();
+        assert_eq!(rho_randomness, derived_rho_randomness);
         assert_eq!(
             state.current_state.initial_rho.decode().unwrap(),
-            initial_rho
+            bp_fee_account::fee_initial_rho(
+                &keys.acct.public.get_affine().unwrap(),
+                asset_id,
+                counter,
+                rho_randomness,
+                &poseidon_params().params,
+            )
+            .unwrap()
         );
         assert_eq!(
             state.current_state.initial_randomness.decode().unwrap(),
@@ -1259,27 +1378,51 @@ mod tests {
         );
 
         // Same input as a regular account yields unrelated values.
-        let (randomness, rho_randomness) = keys
+        let (randomness, account_rho_randomness) = keys
             .acct
             .derive_account_randomness(ctx, asset_id, counter)
             .unwrap();
         assert_ne!(initial_randomness, randomness);
-        assert_ne!(initial_rho, rho_randomness);
+        assert_ne!(rho_randomness, account_rho_randomness);
 
-        let next = keys
+        let (next, _) = keys
             .acct
             .fee_account_state(asset_id, balance, counter + 1, ctx)
             .unwrap();
         assert_ne!(state.current_state, next.current_state);
 
-        let proof =
-            FeeAccountRegistrationProof::<()>::new_given_state(&mut rng, &keys.acct, &state, ctx)
-                .unwrap();
+        let proof = FeeAccountRegistrationProof::<()>::new_given_state(
+            &mut rng,
+            &keys.acct,
+            &state,
+            rho_randomness,
+            counter,
+            ctx,
+        )
+        .unwrap();
         assert_eq!(
             proof.account_state_commitment,
             state.current_commitment().unwrap()
         );
-        proof.verify(ctx).unwrap();
+        proof.verify(ctx, &mut rng).unwrap();
+
+        // The counter is part of the statement
+        let mut wrong_counter = proof.clone();
+        wrong_counter.counter += 1;
+        assert!(wrong_counter.verify(ctx, &mut rng).is_err());
+
+        // A state for one counter does not register under another
+        assert!(
+            FeeAccountRegistrationProof::<()>::new_given_state(
+                &mut rng,
+                &keys.acct,
+                &state,
+                rho_randomness,
+                counter + 1,
+                ctx,
+            )
+            .is_err()
+        );
     }
 }
 

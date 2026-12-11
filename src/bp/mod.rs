@@ -635,6 +635,7 @@ mod tests {
     use crate::split_types::{AffirmationDeviceRequest, AffirmationDeviceResponse};
     use ark_ec::short_weierstrass::Affine;
     use bounded_collections::BoundedVec;
+    use dock_crypto_utils::elgamal::Ciphertext;
     use polymesh_dart_common::NullifierSkGenCounter;
     use rand_core::SeedableRng;
 
@@ -1159,29 +1160,41 @@ mod tests {
         let asset_id: AssetId = 0;
         let balance: Balance = 1000;
 
-        let account_state =
-            FeeAccountAssetState::new(&mut rng, &keys.acct.public, asset_id, balance).unwrap();
+        let counter = 0;
 
-        let (protocol, device_request) =
-            FeeRegHostProtocol::init(&mut rng, &keys.acct.public, &account_state, 0, ctx).unwrap();
+        let (account_state, rho_randomness) =
+            FeeAccountAssetState::new(&mut rng, &keys.acct.public, asset_id, balance, counter)
+                .unwrap();
+
+        let (protocol, device_request) = FeeRegHostProtocol::init(
+            &mut rng,
+            &keys.acct.public,
+            &account_state,
+            rho_randomness,
+            counter,
+            ctx,
+        )
+        .unwrap();
 
         let device_response = create_fee_account_registration_auth_proof_given_randomness(
             &mut rng,
             &(&keys.acct).into(),
-            account_state.current_state.initial_rho.decode().unwrap(),
             account_state
                 .current_state
                 .initial_randomness
                 .decode()
                 .unwrap(),
+            rho_randomness,
             &device_request,
             &crate::device::DeviceGenerators::from_host(),
         )
         .unwrap();
 
-        let proof = protocol.finish::<()>(&device_response).unwrap();
+        let proof = protocol
+            .finish::<_, ()>(&mut rng, &device_response)
+            .unwrap();
 
-        proof.verify(ctx).unwrap();
+        proof.verify(ctx, &mut rng).unwrap();
     }
 
     #[test]
@@ -1195,8 +1208,9 @@ mod tests {
         let topup_amount: Balance = 500;
 
         let mut account_state =
-            FeeAccountAssetState::new(&mut rng, &keys.acct.public, asset_id, initial_balance)
-                .unwrap();
+            FeeAccountAssetState::new(&mut rng, &keys.acct.public, asset_id, initial_balance, 0)
+                .unwrap()
+                .0;
 
         let mut fee_tree =
             ProverCurveTree::<FEE_ACCOUNT_TREE_L, FEE_ACCOUNT_TREE_M, FeeAccountTreeConfig>::new(
@@ -1259,8 +1273,9 @@ mod tests {
         let mut states = Vec::new();
         for k in &keys {
             let state =
-                FeeAccountAssetState::new(&mut rng, &k.acct.public, asset_id, initial_balance)
-                    .unwrap();
+                FeeAccountAssetState::new(&mut rng, &k.acct.public, asset_id, initial_balance, 0)
+                    .unwrap()
+                    .0;
             let leaf = state.current_commitment().unwrap().as_leaf_value().unwrap();
             fee_tree.insert(leaf).unwrap();
             states.push(state);
@@ -1282,6 +1297,44 @@ mod tests {
     }
 
     #[test]
+    fn test_fee_reg_batched_verify_rejects_bad_proof() {
+        // A batch with one proof whose public inputs are altered is rejected.
+        let mut rng = rand::rngs::StdRng::seed_from_u64(0);
+        let ctx = b"test-fee-reg-batched";
+        let asset_id: AssetId = 0;
+        let balance: Balance = 1000;
+
+        let keys: Vec<_> = (0..3)
+            .map(|_| AccountKeys::rand(&mut rng).unwrap())
+            .collect();
+        let registrations: Vec<_> = keys
+            .iter()
+            .map(|k| (&k.acct, asset_id, balance, 0))
+            .collect();
+        let (batched, _) =
+            BatchedFeeAccountRegistrationProof::<()>::new(&mut rng, &registrations, ctx).unwrap();
+        batched.verify(ctx, &mut rng).unwrap();
+        assert!(batched.verify(b"wrong-ctx", &mut rng).is_err());
+
+        let tamper = |f: &dyn Fn(&mut FeeAccountRegistrationProof)| {
+            let mut proofs = batched.proofs.clone().into_inner();
+            f(&mut proofs[1]);
+            BatchedFeeAccountRegistrationProof::<()> {
+                proofs: proofs.try_into().unwrap(),
+            }
+        };
+        assert!(tamper(&|p| p.amount += 1).verify(ctx, &mut rng).is_err());
+        assert!(tamper(&|p| p.counter += 1).verify(ctx, &mut rng).is_err());
+        assert!(tamper(&|p| p.asset_id += 1).verify(ctx, &mut rng).is_err());
+        let other_inner = batched.proofs[0].inner.clone();
+        assert!(
+            tamper(&|p| p.inner = other_inner.clone())
+                .verify(ctx, &mut rng)
+                .is_err()
+        );
+    }
+
+    #[test]
     fn test_fee_payment_split() {
         let mut rng = rand::thread_rng();
         let ctx = b"test-fee-payment-split";
@@ -1293,8 +1346,9 @@ mod tests {
         let payment_amount: Balance = 100;
 
         let mut fee_state =
-            FeeAccountAssetState::new(&mut rng, &keys.acct.public, asset_id, initial_balance)
-                .unwrap();
+            FeeAccountAssetState::new(&mut rng, &keys.acct.public, asset_id, initial_balance, 0)
+                .unwrap()
+                .0;
 
         let mut fee_tree =
             ProverCurveTree::<FEE_ACCOUNT_TREE_L, FEE_ACCOUNT_TREE_M, FeeAccountTreeConfig>::new(
@@ -1504,11 +1558,19 @@ mod tests {
 
         let prove_and_verify = |randomness: &FeeAccountRandomnessDeviceResponse| {
             let mut rng = rand::thread_rng();
-            let account_state =
-                fee_account_state_from_pubkey_given_randomness(&pk, asset_id, balance, randomness)
-                    .unwrap();
-            let (protocol, device_request) =
-                FeeRegHostProtocol::init(&mut rng, &pk, &account_state, counter, ctx).unwrap();
+            let (account_state, rho_randomness) = fee_account_state_from_pubkey_given_randomness(
+                &pk, asset_id, balance, counter, randomness,
+            )
+            .unwrap();
+            let (protocol, device_request) = FeeRegHostProtocol::init(
+                &mut rng,
+                &pk,
+                &account_state,
+                rho_randomness,
+                counter,
+                ctx,
+            )
+            .unwrap();
             let device_response = create_fee_account_registration_auth_proof(
                 &mut rng,
                 &key,
@@ -1519,7 +1581,10 @@ mod tests {
                 &DeviceGenerators::from_host(),
             )
             .unwrap();
-            protocol.finish::<()>(&device_response).unwrap().verify(ctx)
+            protocol
+                .finish::<_, ()>(&mut rng, &device_response)
+                .unwrap()
+                .verify(ctx, &mut rng)
         };
 
         prove_and_verify(&device_randomness).unwrap();
@@ -1528,16 +1593,16 @@ mod tests {
         let host_value = || WrappedCanonical::wrap(&PallasScalar::rand(&mut rand::thread_rng()));
         for randomness in [
             FeeAccountRandomnessDeviceResponse {
-                initial_rho: host_value().unwrap(),
-                initial_randomness: host_value().unwrap(),
+                randomness: host_value().unwrap(),
+                rho_randomness: host_value().unwrap(),
             },
             FeeAccountRandomnessDeviceResponse {
-                initial_rho: device_randomness.initial_rho.clone(),
-                initial_randomness: host_value().unwrap(),
+                randomness: device_randomness.randomness.clone(),
+                rho_randomness: host_value().unwrap(),
             },
             FeeAccountRandomnessDeviceResponse {
-                initial_rho: host_value().unwrap(),
-                initial_randomness: device_randomness.initial_randomness.clone(),
+                randomness: host_value().unwrap(),
+                rho_randomness: device_randomness.rho_randomness.clone(),
             },
         ] {
             assert!(prove_and_verify(&randomness).is_err());
@@ -1682,6 +1747,136 @@ mod tests {
         assert_eq!(
             randomness,
             account_state.current_state.randomness.decode().unwrap()
+        );
+    }
+
+    fn escrowed_registration(
+        rng: &mut rand::rngs::ThreadRng,
+    ) -> (
+        AccountAssetRegistrationProof<()>,
+        AccountAssetState,
+        EncryptionKeyPair,
+        Vec<u8>,
+    ) {
+        let ctx = b"trustee-recovery";
+        let tree_params = AccountTreeConfig::parameters();
+        let keys = AccountKeys::rand(rng).unwrap();
+        let trustee = EncryptionKeyPair::rand(rng).unwrap();
+        let (proof, account_state) = AccountAssetRegistrationProof::<()>::new(
+            rng,
+            &keys,
+            1,
+            0,
+            ctx,
+            tree_params,
+            Some(trustee.public),
+        )
+        .unwrap();
+        (proof, account_state, trustee, ctx.to_vec())
+    }
+
+    #[test]
+    fn trustee_recovers_the_registration_state() {
+        let mut rng = rand::thread_rng();
+        let (proof, owner_state, trustee, ctx) = escrowed_registration(&mut rng);
+
+        let recovered = proof.recover_initial_state(&trustee.secret, &ctx).unwrap();
+        assert_eq!(recovered.current_state, owner_state.current_state);
+        assert_eq!(
+            recovered.current_commitment().unwrap(),
+            proof.account_state_commitment
+        );
+    }
+
+    #[test]
+    fn trustee_recovery_rejects_another_trustee_key() {
+        let mut rng = rand::thread_rng();
+        let (proof, _owner_state, _trustee, ctx) = escrowed_registration(&mut rng);
+        let other = EncryptionKeyPair::rand(&mut rng).unwrap();
+
+        let err = proof
+            .recover_initial_state(&other.secret, &ctx)
+            .unwrap_err();
+        assert!(
+            matches!(err, Error::EscrowChunkNotInRange(_)),
+            "got {err:?}"
+        );
+    }
+
+    #[test]
+    fn trustee_recovery_rejects_another_identity() {
+        let mut rng = rand::thread_rng();
+        let (proof, _owner_state, trustee, _ctx) = escrowed_registration(&mut rng);
+
+        let err = proof
+            .recover_initial_state(&trustee.secret, b"another-identity")
+            .unwrap_err();
+        assert!(
+            matches!(err, Error::EscrowCommitmentMismatch),
+            "got {err:?}"
+        );
+    }
+
+    #[test]
+    fn trustee_recovery_needs_an_escrow() {
+        let mut rng = rand::thread_rng();
+        let ctx = b"trustee-recovery-needs-escrow";
+        let tree_params = AccountTreeConfig::parameters();
+        let keys = AccountKeys::rand(&mut rng).unwrap();
+        let trustee = EncryptionKeyPair::rand(&mut rng).unwrap();
+        let (proof, _account_state) =
+            AccountAssetRegistrationProof::<()>::new(&mut rng, &keys, 1, 0, ctx, tree_params, None)
+                .unwrap();
+
+        let err = proof
+            .recover_initial_state(&trustee.secret, ctx)
+            .unwrap_err();
+        assert!(matches!(err, Error::NoTrusteeEscrow), "got {err:?}");
+    }
+
+    #[test]
+    fn escrow_decrypt_rejects_a_chunk_out_of_range() {
+        let mut rng = rand::thread_rng();
+        let trustee = EncryptionKeyPair::rand(&mut rng).unwrap();
+        let enc_gen = dart_gens().force_transfer_enc_gen();
+        let enc_key_gen = AccountCommitmentKeyTrait::sk_enc_gen(&dart_gens().account_comm_key());
+        let pk_t = trustee.public.get_affine().unwrap();
+        let mut escrow = EncryptedAccountState {
+            rho: EncryptedScalar {
+                ciphertexts: [(); ACCOUNT_NUM_CHUNKS].map(|_| {
+                    Ciphertext::new_given_randomness(
+                        &enc_gen,
+                        &PallasScalar::rand(&mut rng),
+                        &pk_t,
+                        &enc_key_gen,
+                    )
+                }),
+            },
+            randomness: EncryptedScalar {
+                ciphertexts: [(); ACCOUNT_NUM_CHUNKS].map(|_| {
+                    Ciphertext::new_given_randomness(
+                        &enc_gen,
+                        &PallasScalar::rand(&mut rng),
+                        &pk_t,
+                        &enc_key_gen,
+                    )
+                }),
+            },
+        };
+        // Replace rho chunk 3 with an encryption of 2^ACCOUNT_CHUNK_BITS, out of range.
+        let out_of_range =
+            (enc_gen.into_group() * PallasScalar::from(1_u64 << ACCOUNT_CHUNK_BITS)).into_affine();
+        escrow.rho.ciphertexts[3] = Ciphertext::new_given_randomness(
+            &out_of_range,
+            &PallasScalar::rand(&mut rng),
+            &pk_t,
+            &enc_key_gen,
+        );
+
+        let err = escrow.decrypt(&trustee.secret).unwrap_err();
+        assert!(
+            matches!(err, Error::EscrowChunkNotInRange(3)),
+            "got {err:?}"
         );
     }
 
@@ -2698,7 +2893,11 @@ mod tests {
             .collect();
         let states: Vec<_> = keys
             .iter()
-            .map(|k| FeeAccountAssetState::new(&mut rng, &k.acct.public, 0, 1000).unwrap())
+            .map(|k| {
+                FeeAccountAssetState::new(&mut rng, &k.acct.public, 0, 1000, 0)
+                    .unwrap()
+                    .0
+            })
             .collect();
         // Only the first account is in the tree, so its topup proof succeeds and the second fails.
         fee_tree

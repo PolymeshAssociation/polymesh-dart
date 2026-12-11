@@ -277,9 +277,8 @@ impl AccountKeyPair {
         self.derive_randomness(ACCOUNT_RANDOMNESS_DST, identity, asset_id, counter)
     }
 
-    /// Derives fee account `(initial_rho, initial_randomness)` from the same input as
-    /// `derive_account_randomness` under a separate domain. The first output is `initial_rho`, not
-    /// the commitment randomness as in `derive_account_randomness`. Differs from
+    /// Derives fee account `(randomness, rho_randomness)` from the same input as
+    /// `derive_account_randomness` under a separate domain. Differs from
     /// `MasterSeed::derive_fee_account_randomness` for the same keys.
     pub fn derive_fee_account_randomness(
         &self,
@@ -290,23 +289,26 @@ impl AccountKeyPair {
         self.derive_randomness(FEE_ACCOUNT_RANDOMNESS_DST, identity, asset_id, counter)
     }
 
-    /// Creates a fee account state from `derive_fee_account_randomness`.
+    /// Creates a fee account state from `derive_fee_account_randomness`. Returns
+    /// `(FeeAccountAssetState, rho_randomness)` where `rho_randomness` is needed for the registration proof.
     pub fn fee_account_state(
         &self,
         asset_id: AssetId,
         balance: Balance,
         counter: NullifierSkGenCounter,
         identity: &[u8],
-    ) -> Result<FeeAccountAssetState, Error> {
-        let (initial_rho, initial_randomness) =
+    ) -> Result<(FeeAccountAssetState, PallasScalar), Error> {
+        let (randomness, rho_randomness) =
             self.derive_fee_account_randomness(identity, asset_id, counter)?;
-        FeeAccountAssetState::new_given_randomness(
+        let state = FeeAccountAssetState::new_given_randomness(
             &self.public,
             asset_id,
             balance,
-            initial_rho,
-            initial_randomness,
-        )
+            counter,
+            randomness,
+            rho_randomness,
+        )?;
+        Ok((state, rho_randomness))
     }
 
     fn derive_randomness(
