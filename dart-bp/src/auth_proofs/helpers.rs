@@ -4,6 +4,7 @@ use crate::error::Result;
 #[cfg(not(feature = "ignore_prover_input_sanitation"))]
 use ark_ec::VariableBaseMSM;
 use ark_ec::{AffineRepr, CurveGroup};
+use ark_ff::PrimeField;
 use ark_std::UniformRand;
 use ark_std::collections::BTreeMap;
 #[cfg(not(feature = "ignore_prover_input_sanitation"))]
@@ -15,6 +16,12 @@ use rand_core::CryptoRngCore;
 use schnorr_pok::discrete_log::PokDiscreteLogProtocol;
 use schnorr_pok::partial::{PartialPokDiscreteLog, PartialSchnorrResponse};
 use schnorr_pok::{SchnorrChallengeContributor, SchnorrCommitment, SchnorrResponse};
+use zeroize::Zeroizing;
+
+/// `sk^{-1}`, wrapped so it zeroizes on drop.
+pub fn invert_secret_key<F: PrimeField>(sk: &F) -> Result<Zeroizing<F>> {
+    Ok(Zeroizing::new(sk.inverse().ok_or(Error::InvertingZero)?))
+}
 
 pub fn init_acc_comm_protocol<R: CryptoRngCore, G: AffineRepr>(
     rng: &mut R,

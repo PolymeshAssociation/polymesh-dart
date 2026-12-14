@@ -25,7 +25,7 @@ use dock_crypto_utils::randomized_mult_checker::{
     PairRandomizedMultCheckerGuard, RandomizedMultChecker, RandomizedMultCheckerGuard,
 };
 use polymesh_dart_bp::leg as bp_leg;
-use polymesh_dart_bp::util::batch_verify_bp_with_rng;
+use polymesh_dart_bp::util::{batch_verify_bp_with_rng, invert_secret_key};
 use polymesh_dart_common::{
     AssetId, Balance, LegId, MAX_ASSET_ID, MAX_LEG_ENCRYPTION_SIZE, MAX_MEDIATOR_ENCRYPTION_SIZE,
     MediatorId,
@@ -1538,6 +1538,66 @@ impl LegEncrypted {
         Ok(mediators)
     }
 
+    /// The mediator affirmation keys of this leg, recovered with an asset encryption key: the
+    /// mediators' account public keys in the leg's mediator order, or `None` when the leg holds
+    /// no mediator entries (its asset ID is revealed).
+    /// Errors with `NotAParty` when `keys` is not an asset encryption key of the leg at
+    /// `key_index`, or `affirmation_key` is not one of its mediators. Errors when neither
+    /// `key_index` nor `affirmation_key` is given.
+    pub fn mediator_affirmation_keys(
+        &self,
+        keys: &EncryptionKeyPair,
+        key_index: Option<usize>,
+        affirmation_key: Option<&AccountPublicKey>,
+    ) -> Result<Option<Vec<AccountPublicKey>>, Error> {
+        let leg_enc = self.decode()?;
+        let Some(entries) = &leg_enc.mediators else {
+            return Ok(None);
+        };
+        let sk_inv = invert_secret_key(&keys.secret.0.0)?;
+        let enc_index = match (key_index, affirmation_key) {
+            (Some(idx), _) => {
+                // Decrypt the asset ID at that index to ensure the key is valid for this leg.
+                match leg_enc.decrypt_asset_id(
+                    &sk_inv,
+                    false,
+                    idx,
+                    dart_gens().leg_asset_value_gen().into_group(),
+                    MAX_ASSET_ID,
+                ) {
+                    Ok(_) => idx,
+                    Err(polymesh_dart_bp::Error::AssetIdNotInRange(_)) => {
+                        return Err(Error::NotAParty);
+                    }
+                    Err(e) => return Err(e.into()),
+                }
+            }
+            (None, Some(affirmation_key)) => {
+                let ak = affirmation_key.get_affine()?;
+                let mut found = None;
+                for entry in entries {
+                    if let Ok(idx) = entry.find_key_index_given_sk_inv(&sk_inv, &ak) {
+                        found = Some(idx);
+                        break;
+                    }
+                }
+                found.ok_or(Error::NotAParty)?
+            }
+            (None, None) => {
+                return Err(Error::NotAParty);
+            }
+        };
+        if entries.is_empty() {
+            return Ok(Some(Vec::new()));
+        }
+        let mut result = Vec::with_capacity(entries.len());
+        for entry in entries {
+            let ak = entry.affirmation_key_given_sk_inv(&sk_inv, enc_index)?;
+            result.push(AccountPublicKey::from_affine(ak)?);
+        }
+        Ok(Some(result))
+    }
+
     /// Attempt to decrypt the leg using the provided key pair and optional auditor/mediator key index.
     ///
     /// Every mediator entry is encrypted to every asset encryption key, so an encryption key alone
@@ -1954,10 +2014,4 @@ fn find_mediator_given_sk_inv(
                 .ok()
                 .map(|key_idx| (med_idx, key_idx))
         })
-}
-
-fn invert_secret_key(sk: &PallasScalar) -> Result<Zeroizing<PallasScalar>, Error> {
-    Ok(Zeroizing::new(
-        sk.inverse().ok_or(polymesh_dart_bp::Error::InvertingZero)?,
-    ))
 }

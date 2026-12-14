@@ -5,6 +5,7 @@ use crate::auth_proofs::{AuthProofOnlySks, AuthProofOnlySksProtocol, DeviceTxnTy
 use crate::discrete_log::solve_discrete_log_precomputed;
 use crate::dst;
 use crate::error::*;
+use crate::poseidon_impls::poseidon_2::Poseidon_hash_2_simple;
 use crate::poseidon_impls::poseidon_2::constraints::Poseidon_hash_2_constraints_simple;
 use crate::poseidon_impls::poseidon_2::params::Poseidon2Params;
 use crate::util::{bp_gens_for_vec_commitment, handle_verification_tuple};
@@ -204,7 +205,7 @@ impl<G: AffineRepr, const CHUNK_BITS: usize, const NUM_CHUNKS: usize>
     ) -> Result<Self> {
         let _ = Self::CHECK_CHUNK_BITS;
 
-        ensure_correct_registration_state(account)?;
+        ensure_correct_registration_state(account, counter, rho_randomness, poseidon_config)?;
         let pk_aff = account.pk_aff();
         let pk_enc = account.pk_enc();
         let mut transcript_ref = prover.transcript();
@@ -2095,9 +2096,15 @@ fn ensure_correct_sk<G: AffineRepr>(
     }
 }
 
-fn ensure_correct_registration_state<G: AffineRepr>(account: &AccountState<G>) -> Result<()> {
+fn ensure_correct_registration_state<G: AffineRepr>(
+    account: &AccountState<G>,
+    counter: NullifierSkGenCounter,
+    rho_randomness: G::ScalarField,
+    poseidon_config: &Poseidon2Params<G::ScalarField>,
+) -> Result<()> {
     #[cfg(feature = "ignore_prover_input_sanitation")]
     {
+        let _ = (account, counter, rho_randomness, poseidon_config);
         return Ok(());
     }
 
@@ -2116,6 +2123,14 @@ fn ensure_correct_registration_state<G: AffineRepr>(account: &AccountState<G>) -
         if account.randomness().square() != account.current_randomness() {
             return Err(Error::RegistrationError(
                 "Randomness relation not satisfied".to_string(),
+            ));
+        }
+        let combined = AccountState::<G>::concat_asset_id_counter(account.asset_id(), counter);
+        if account.rho()
+            != Poseidon_hash_2_simple::<G::ScalarField>(rho_randomness, combined, poseidon_config)?
+        {
+            return Err(Error::RegistrationError(
+                "Rho must be Poseidon2(rho_randomness, asset_id || counter)".to_string(),
             ));
         }
         Ok(())
@@ -2414,6 +2429,44 @@ pub mod tests {
         )
         .unwrap();
         assert_ne!(account1, account4);
+    }
+
+    #[test]
+    fn registration_rejects_rho_not_from_rho_randomness() {
+        // The prover rejects a `rho_randomness` or counter that doesn't give the account's `rho`.
+        let mut rng = rand::thread_rng();
+        let account_tree_params =
+            SelRerandProofParameters::<PallasParameters, VestaParameters>::new(1 << 12, 1 << 12)
+                .unwrap();
+        let account_comm_key = setup_comm_key(b"testing");
+        let asset_id = 1;
+        let (sk_i, pk_i) = keygen_sig(&mut rng, account_comm_key.sk_gen());
+        let (sk_enc, pk_enc) = keygen_enc(&mut rng, account_comm_key.sk_enc_gen());
+        let id = Fr::rand(&mut rng);
+        let (account, rho_randomness, counter, poseidon_params) =
+            new_account(&mut rng, asset_id, pk_i, pk_enc, id);
+        let account_comm = account.commit(account_comm_key.clone()).unwrap();
+
+        let prove = |rho_randomness: Fr, counter: NullifierSkGenCounter| {
+            RegTxnProof::<_, 48, 6>::new(
+                &mut rand::thread_rng(),
+                sk_i.0,
+                sk_enc.0,
+                &account,
+                account_comm.clone(),
+                rho_randomness,
+                counter,
+                b"test-nonce",
+                account_comm_key.clone(),
+                &account_tree_params.even_parameters.pc_gens(),
+                &account_tree_params.even_parameters.bp_gens(),
+                poseidon_params,
+                None,
+            )
+        };
+        assert!(prove(rho_randomness, counter).is_ok());
+        assert!(prove(Fr::rand(&mut rng), counter).is_err());
+        assert!(prove(rho_randomness, counter + 1).is_err());
     }
 
     #[test]

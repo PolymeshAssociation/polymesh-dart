@@ -44,6 +44,8 @@ use schnorr_pok::partial::{
 use schnorr_pok::{SchnorrChallengeContributor, SchnorrCommitment, SchnorrResponse};
 use zeroize::Zeroize;
 
+pub use crate::auth_proofs::helpers::invert_secret_key;
+
 /// Re-seed an RNG to generate a new non-shared RNG.
 ///
 /// This is useful when using the `parallel` feature to ensure that different threads have different RNGs.
@@ -850,9 +852,9 @@ pub(crate) fn create_bp_and_null_t_values<
     let r = if include_sk {
         let sk_enc =
             sk_enc.ok_or_else(|| Error::ProofGenerationError("sk_enc is missing".to_string()))?;
-        let sk_enc_inv = sk_enc.inverse().ok_or(Error::InvertingZero)?;
+        let sk_enc_inv = invert_secret_key(&sk_enc)?;
         wits.push(sk_enc);
-        wits.push(sk_enc_inv);
+        wits.push(*sk_enc_inv);
         blindings.push(sk_enc_blinding.ok_or_else(|| {
             Error::ProofGenerationError("sk_enc_blinding is missing".to_string())
         })?);
@@ -874,7 +876,7 @@ pub(crate) fn create_bp_and_null_t_values<
             comm_bp_blinding,
             t_null,
             t_bp,
-            Some(sk_enc_inv),
+            Some(*sk_enc_inv),
         )
     } else {
         let (comm_bp, mut vars) = prover.commit_vec(&wits, comm_bp_blinding, bp_gens);
@@ -1167,7 +1169,8 @@ pub(crate) fn generate_sigma_t_values_for_common_state_change<
         pc_gens,
         bp_gens,
     )?;
-    let sk_enc_inv = sk_enc_inv.ok_or(Error::InvertingZero)?;
+    let sk_enc_inv = sk_enc_inv
+        .ok_or_else(|| Error::ProofGenerationError("sk_enc_inv is missing".to_string()))?;
 
     // Create leg-link T-values (solo only)
     let enc_key_gen = account_comm_key.sk_enc_gen();

@@ -1,14 +1,13 @@
 //! Batch trial decryption for Twisted ElGamal amount ciphertexts that share one decryption key.
 
+use crate::auth_proofs::helpers::invert_secret_key;
 use crate::discrete_log::solve_discrete_log_precomputed_batch;
 use crate::{Error, error::Result};
 use ark_ec::scalar_mul::glv::GLVConfig;
 use ark_ec::scalar_mul::glv::eisenstein::glv_mul_same_scalar;
 use ark_ec::short_weierstrass::{Affine, Projective};
 use ark_ec::{AffineRepr, CurveGroup};
-use ark_ff::Field;
 use ark_std::vec::Vec;
-use zeroize::Zeroize;
 
 /// `ct_i - sk^{-1} * eph_pk_i` for each amount ciphertext, sharing one `sk^{-1}` decomposition and
 /// one field inversion per ladder column across the batch. `eph_pks` and `cts` must have equal
@@ -21,9 +20,8 @@ pub fn batch_decrypt_points<P: GLVConfig>(
     if eph_pks.len() != cts.len() {
         return Err(Error::SizeMismatch(eph_pks.len().abs_diff(cts.len())));
     }
-    let mut sk_inv = sk.inverse().ok_or(Error::InvertingZero)?;
-    let masks = glv_mul_same_scalar::<P>(eph_pks, sk_inv);
-    sk_inv.zeroize();
+    let sk_inv = invert_secret_key(sk)?;
+    let masks = glv_mul_same_scalar::<P>(eph_pks, *sk_inv);
     let pts: Vec<Projective<P>> = cts.iter().zip(masks).map(|(ct, mask)| *ct - mask).collect();
     Ok(Projective::<P>::normalize_batch(&pts))
 }

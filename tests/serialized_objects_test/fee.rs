@@ -8,8 +8,9 @@ type FeeProverTree = ProverCurveTree<FEE_ACCOUNT_TREE_L, FEE_ACCOUNT_TREE_M, Fee
 
 fn alice_fee_tree(keys: &AccountKeys) -> (FeeProverTree, FeeAccountAssetState) {
     let mut rng = default_rng();
-    let fee_state =
-        FeeAccountAssetState::new(&mut rng, &keys.acct.public, ASSET_ID_1, BALANCE).unwrap();
+    let fee_state = FeeAccountAssetState::new(&mut rng, &keys.acct.public, ASSET_ID_1, BALANCE, 0)
+        .unwrap()
+        .0;
     let mut fee_tree = FeeProverTree::new(FEE_ACCOUNT_TREE_HEIGHT).unwrap();
     let leaf = fee_state
         .current_commitment()
