@@ -1,7 +1,7 @@
 //! Batch trial decryption for Twisted ElGamal amount ciphertexts that share one decryption key.
 
+use crate::auth_proofs::helpers::invert_secret_key;
 use crate::discrete_log::solve_discrete_log_precomputed_batch;
-use crate::util::invert_secret_key;
 use crate::{Error, error::Result};
 use ark_ec::scalar_mul::glv::GLVConfig;
 use ark_ec::scalar_mul::glv::eisenstein::glv_mul_same_scalar;

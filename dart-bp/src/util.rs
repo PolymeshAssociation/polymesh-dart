@@ -42,12 +42,9 @@ use schnorr_pok::partial::{
     Partial2PokPedersenCommitment, PartialPokDiscreteLog, PartialSchnorrResponse,
 };
 use schnorr_pok::{SchnorrChallengeContributor, SchnorrCommitment, SchnorrResponse};
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::Zeroize;
 
-/// `sk^{-1}`, wrapped so it zeroizes on drop.
-pub fn invert_secret_key<F: PrimeField>(sk: &F) -> Result<Zeroizing<F>> {
-    Ok(Zeroizing::new(sk.inverse().ok_or(Error::InvertingZero)?))
-}
+pub use crate::auth_proofs::helpers::invert_secret_key;
 
 /// Re-seed an RNG to generate a new non-shared RNG.
 ///

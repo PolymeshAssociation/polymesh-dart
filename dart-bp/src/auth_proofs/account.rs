@@ -1,6 +1,7 @@
 use crate::auth_proofs::account_comm_key::{AccountCommitmentKeyTrait, NUM_GENERATORS};
 use crate::auth_proofs::account_state::{AccountState, AccountStateCommitment};
 use crate::auth_proofs::fee_account::has_large_multiplicative_order;
+use crate::auth_proofs::helpers::invert_secret_key;
 use crate::auth_proofs::helpers::{
     ensure_correct_updated_account_commitment, init_acc_comm_protocol,
     init_rand_new_comm_anchor_protocol, resp_acc_comm, verify_acc_comm,
@@ -11,7 +12,6 @@ use crate::auth_proofs::leg::{
 };
 use crate::auth_proofs::{AUTH_TXN_LABEL, DeviceTxnType, NULLIFIER_LABEL};
 use crate::poseidon_impls::poseidon_2::Poseidon2Params;
-use crate::util::invert_secret_key;
 use crate::{
     ACCOUNT_COMMITMENT_LABEL, Error, LEG_ACTION_LABEL, LEG_ENC_LABEL, NONCE_LABEL,
     PARTY_EPH_PK_LABEL, RE_RANDOMIZED_PATH_LABEL, TXN_CHALLENGE_LABEL, add_to_transcript, dst,

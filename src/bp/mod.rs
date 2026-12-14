@@ -1098,33 +1098,10 @@ mod tests {
 
         let recovered = proof.decrypt(0, &recipient.enc.secret).unwrap();
         assert_eq!(recovered, distributor.secret.inner().0);
-    }
 
-    #[test]
-    fn key_distribution_decrypt_for_recipient() {
-        let mut rng = rand::thread_rng();
-        let distributor = EncryptionKeyPair::rand(&mut rng).unwrap();
-        let recipients = [
-            EncryptionKeyPair::rand(&mut rng).unwrap(),
-            EncryptionKeyPair::rand(&mut rng).unwrap(),
-        ];
-        let params = curve_tree::get_account_curve_tree_parameters();
-        let nonce = b"test-nonce";
-
-        let proof = KeyDistributionProof::<()>::new(
-            &mut rng,
-            &distributor,
-            recipients.iter().map(|r| r.public).collect(),
-            nonce,
-            params,
-        )
-        .unwrap();
-
-        for recipient in &recipients {
-            let pair = proof.decrypt_for_recipient(recipient).unwrap();
-            assert_eq!(pair.public, distributor.public);
-            assert_eq!(pair.secret.inner().0, distributor.secret.inner().0);
-        }
+        let pair = proof.decrypt_for_recipient(&recipient.enc).unwrap();
+        assert_eq!(pair.public, distributor.public);
+        assert_eq!(pair.secret.inner().0, distributor.secret.inner().0);
 
         let outsider = EncryptionKeyPair::rand(&mut rng).unwrap();
         assert!(matches!(
@@ -1135,7 +1112,7 @@ mod tests {
         let mut wrong_public_key = proof.clone();
         wrong_public_key.public_key = outsider.public;
         assert!(matches!(
-            wrong_public_key.decrypt_for_recipient(&recipients[0]),
+            wrong_public_key.decrypt_for_recipient(&recipient.enc),
             Err(Error::InconsistentKeyPair {
                 key: KeyPairKind::Encryption,
                 reason: KeyPairInconsistency::Mismatch
@@ -1175,6 +1152,16 @@ mod tests {
             .unwrap();
         let recovered = decoded.decrypt(index, &recipients[0].secret).unwrap();
         assert_eq!(recovered, distributor.secret.inner().0);
+
+        for recipient in &recipients[..max_recipients] {
+            let pair = decoded.decrypt_for_recipient(recipient).unwrap();
+            assert_eq!(pair.public, distributor.public);
+            assert_eq!(pair.secret.inner().0, distributor.secret.inner().0);
+        }
+        assert!(matches!(
+            decoded.decrypt_for_recipient(&recipients[max_recipients]),
+            Err(Error::NotAParty)
+        ));
 
         assert!(matches!(
             KeyDistributionProof::<T>::new(
