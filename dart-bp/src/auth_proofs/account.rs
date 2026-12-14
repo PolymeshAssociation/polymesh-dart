@@ -1,6 +1,7 @@
 use crate::auth_proofs::account_comm_key::{AccountCommitmentKeyTrait, NUM_GENERATORS};
 use crate::auth_proofs::account_state::{AccountState, AccountStateCommitment};
 use crate::auth_proofs::fee_account::has_large_multiplicative_order;
+use crate::auth_proofs::helpers::invert_secret_key;
 use crate::auth_proofs::helpers::{
     ensure_correct_updated_account_commitment, init_acc_comm_protocol,
     init_rand_new_comm_anchor_protocol, resp_acc_comm, verify_acc_comm,
@@ -18,7 +19,6 @@ use crate::{
 };
 use ark_ec::AffineRepr;
 use ark_ec::CurveGroup;
-use ark_ff::Field;
 use ark_serialize::{CanonicalDeserialize, CanonicalSerialize};
 use ark_std::string::ToString;
 use ark_std::{UniformRand, format, vec, vec::Vec};
@@ -34,6 +34,7 @@ use schnorr_pok::partial::{
     Partial2PokPedersenCommitment, PartialPokDiscreteLog, PartialPokPedersenCommitment,
     PartialSchnorrResponse,
 };
+use zeroize::Zeroizing;
 // Auth proof will prove a different relation for ct_amount and ct_asset_id.
 // ct_amount_1 = S[2] * sk_enc^{-1} + B * k_1
 // ct_asset_id_1 = S[3] * sk_enc^{-1} + B * k_2
@@ -307,7 +308,7 @@ impl<G: AffineRepr> AuthProofAffirmation<G> {
             // `resp_re_randomized_account_commitment.0[1]`.
             let is_sender = conf.party_eph_pk.is_sender();
             let t_participant = PokPedersenCommitmentProtocol::init(
-                sk_enc_inv,
+                *sk_enc_inv,
                 sk_enc_inv_blinding,
                 &conf.party_eph_pk.eph_pk_participant(),
                 sk_enc,
@@ -322,7 +323,7 @@ impl<G: AffineRepr> AuthProofAffirmation<G> {
                 &mut transcript,
             )?;
             let t_participant_prime = PokDiscreteLogProtocol::init(
-                sk_enc_inv,
+                *sk_enc_inv,
                 sk_enc_inv_blinding,
                 &conf.party_eph_pk.eph_pk_participant_prime(),
             );
@@ -340,11 +341,11 @@ impl<G: AffineRepr> AuthProofAffirmation<G> {
                 assert!(offset_amount < k_amounts.len());
                 let eph_pk_base = conf.party_eph_pk.eph_pk_amount();
                 partial_ct_amounts.push(
-                    (comm_re_rand_gen * k_amounts[offset_amount] + eph_pk_base * sk_enc_inv)
+                    (comm_re_rand_gen * k_amounts[offset_amount] + eph_pk_base * *sk_enc_inv)
                         .into_affine(),
                 );
                 let t_amount = PokPedersenCommitmentProtocol::init(
-                    sk_enc_inv,
+                    *sk_enc_inv,
                     sk_enc_inv_blinding,
                     &eph_pk_base,
                     k_amounts[offset_amount],
@@ -372,8 +373,11 @@ impl<G: AffineRepr> AuthProofAffirmation<G> {
                 let eph_pk_base = conf.party_eph_pk.eph_pk_asset_id().unwrap();
                 if is_asset_id_revealed {
                     // If asset id is not revealed in this leg but revealed in some other leg
-                    let t_asset_id =
-                        PokDiscreteLogProtocol::init(sk_enc_inv, sk_enc_inv_blinding, &eph_pk_base);
+                    let t_asset_id = PokDiscreteLogProtocol::init(
+                        *sk_enc_inv,
+                        sk_enc_inv_blinding,
+                        &eph_pk_base,
+                    );
                     let y = (conf.encryption.asset_id_ciphertext().unwrap() - h_at.unwrap())
                         .into_affine();
                     t_asset_id.challenge_contribution(
@@ -393,11 +397,11 @@ impl<G: AffineRepr> AuthProofAffirmation<G> {
                     }
                     partial_ct_asset_ids.push(
                         (comm_re_rand_gen * k_asset_ids[offset_asset_id]
-                            + eph_pk_base * sk_enc_inv)
+                            + eph_pk_base * *sk_enc_inv)
                             .into_affine(),
                     );
                     let t_asset_id = PokPedersenCommitmentProtocol::init(
-                        sk_enc_inv,
+                        *sk_enc_inv,
                         sk_enc_inv_blinding,
                         &eph_pk_base,
                         k_asset_ids[offset_asset_id],
@@ -454,10 +458,10 @@ impl<G: AffineRepr> AuthProofAffirmation<G> {
 
         // For D * sk_enc^{-1} - B * r * sk_enc^{-1} = enc_gen
         let t_enc_key_gen = PokPedersenCommitmentProtocol::init(
-            sk_enc_inv,
+            *sk_enc_inv,
             sk_enc_inv_blinding,
             &D,
-            -(r * sk_enc_inv),
+            -(r * *sk_enc_inv),
             G::ScalarField::rand(rng),
             &comm_re_rand_gen,
         );
@@ -935,8 +939,10 @@ impl<G: AffineRepr> AuthProofAffirmation<G> {
     }
 
     /// Just for mocking
-    pub(crate) fn sk_enc_inverse(sk_enc: &G::ScalarField) -> error::Result<G::ScalarField> {
-        sk_enc.inverse().ok_or(Error::InvertingZero)
+    pub(crate) fn sk_enc_inverse(
+        sk_enc: &G::ScalarField,
+    ) -> error::Result<Zeroizing<G::ScalarField>> {
+        invert_secret_key(sk_enc)
     }
 
     /// Errors unless, under `sk_enc`, each leg's `amount` opens `ct_amount` and each leg's

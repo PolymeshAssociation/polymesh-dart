@@ -144,22 +144,25 @@ fn build_instant_proof(
     let revealed = s.leg_enc.is_asset_id_revealed()?;
     for acct in s.mediator_accts.iter().flatten() {
         let keys = acct.keys();
-        let proof = if revealed {
-            let mediator_index = asset_mediators
+        let mediator_index = if revealed {
+            asset_mediators
                 .iter()
                 .position(|key| *key == keys.acct.public)
-                .expect("Account is a mediator of the asset");
-            let mediator_id = mediator_index as MediatorId;
-            MediatorAffirmationProof::new_revealed(rng, &s.leg_ref, &keys, mediator_id, true)?
+                .expect("Account is a mediator of the asset")
         } else {
-            let (mediator_index, _) = s
-                .leg_enc
+            s.leg_enc
                 .find_mediator(&keys.enc, &keys.acct.public)?
-                .expect("Account is a mediator of the leg");
-            let mediator_id = mediator_index as MediatorId;
-            let med_enc = s.leg_enc.mediator_encryption(mediator_id)?;
-            MediatorAffirmationProof::new(rng, &s.leg_ref, &med_enc, &keys, mediator_id, true)?
+                .expect("Account is a mediator of the leg")
+                .0
         };
+        let proof = MediatorAffirmationProof::new(
+            rng,
+            &s.leg_ref,
+            &s.leg_enc,
+            &keys,
+            mediator_index as MediatorId,
+            true,
+        )?;
         builder.add_mediator_affirmation(s.leg_ref.leg_id(), proof)?;
     }
     Ok(builder.build()?)

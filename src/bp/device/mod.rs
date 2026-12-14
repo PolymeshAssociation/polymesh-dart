@@ -517,18 +517,23 @@ pub fn account_state_from_pubkeys_given_randomness(
 }
 
 /// Builds a fee account state from the device-returned public key and fee account randomness.
+/// Returns `(FeeAccountAssetState, rho_randomness)`.
 #[cfg(feature = "host_proofs")]
 pub fn fee_account_state_from_pubkey_given_randomness(
     pk: &AccountPublicKey,
     asset_id: AssetId,
     balance: Balance,
+    counter: NullifierSkGenCounter,
     randomness: &FeeAccountRandomnessDeviceResponse,
-) -> Result<FeeAccountAssetState, Error> {
-    FeeAccountAssetState::new_given_randomness(
+) -> Result<(FeeAccountAssetState, PallasScalar), Error> {
+    let rho_randomness = randomness.rho_randomness.decode()?;
+    let state = FeeAccountAssetState::new_given_randomness(
         pk,
         asset_id,
         balance,
-        randomness.initial_rho.decode()?,
-        randomness.initial_randomness.decode()?,
-    )
+        counter,
+        randomness.randomness.decode()?,
+        rho_randomness,
+    )?;
+    Ok((state, rho_randomness))
 }

@@ -168,21 +168,15 @@ impl<
     ) -> Result<(), Error> {
         for (leg_aff, leg) in self.leg_affirmations.iter().zip(&self.settlement.legs) {
             let leg_enc = leg.leg_enc();
-            let revealed_mediator_keys: Option<Vec<&AccountPublicKey>> = leg
-                .revealed_asset_id()
-                .and_then(|asset_id| asset_lookup.assets.get(&asset_id))
-                .map(|keys| keys.mediators.iter().collect());
             for mediator in &leg_aff.mediators {
-                if mediator.is_asset_id_revealed() {
-                    let mediator_key = revealed_mediator_keys
-                        .as_ref()
-                        .and_then(|keys| keys.get(mediator.key_index as usize).copied())
-                        .ok_or(Error::MediatorNotFound(mediator.key_index))?;
-                    mediator.verify_revealed_with_context(ctx, mediator_key)?;
-                } else {
-                    let med_enc = leg_enc.mediator_encryption(mediator.key_index)?;
-                    mediator.verify_with_context(ctx, &med_enc)?;
-                }
+                mediator.verify_with_context(ctx, leg_enc, |asset_id, key_index| {
+                    asset_lookup
+                        .assets
+                        .get(&asset_id)
+                        .and_then(|keys| keys.mediators.iter().nth(key_index as usize))
+                        .cloned()
+                        .ok_or(Error::MediatorNotFound(key_index))
+                })?;
             }
             leg_aff
                 .sender

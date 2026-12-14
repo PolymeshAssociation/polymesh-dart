@@ -161,6 +161,7 @@ pub fn gen_fee_account_registration_proof() {
         &fee_keys.acct,
         ASSET_ID_1,
         BALANCE,
+        0,
         IDENTITY,
     )
     .unwrap();
@@ -212,7 +213,12 @@ pub fn gen_batched_fee_account_registration_proof() {
         .iter()
         .map(|s| AccountKeys::from_seed(s).unwrap())
         .collect();
-    let registrations: Vec<(&AccountKeyPair, AssetId, Balance)> = keys
+    let registrations: Vec<(
+        &AccountKeyPair,
+        AssetId,
+        Balance,
+        polymesh_dart_common::NullifierSkGenCounter,
+    )> = keys
         .iter()
         .enumerate()
         .map(|(i, k)| {
@@ -220,6 +226,7 @@ pub fn gen_batched_fee_account_registration_proof() {
                 &k.acct,
                 ASSET_ID_1 + i as AssetId,
                 BALANCE * (i as Balance + 1),
+                0,
             )
         })
         .collect();
@@ -374,7 +381,7 @@ fn verify_v1_encryption_key_registration_proof() {
 #[test]
 fn verify_v1_fee_account_registration_proof() {
     let proof: FeeAccountRegistrationProof = load_scale_v1(FEE_ACCOUNT_REGISTRATION_PROOF);
-    proof.verify(IDENTITY).unwrap();
+    proof.verify(IDENTITY, &mut default_rng()).unwrap();
 }
 
 #[test]
@@ -382,7 +389,7 @@ fn verify_v1_batched_fee_account_registration_proof() {
     let filename = batched_fee_account_registration_proof_file();
     let proof: BatchedFeeAccountRegistrationProof = load_scale_v1(&filename);
     assert_eq!(proof.proofs.len(), FEE_REG_BATCH_SIZE);
-    proof.verify(IDENTITY).unwrap();
+    proof.verify(IDENTITY, &mut default_rng()).unwrap();
 }
 
 #[test]

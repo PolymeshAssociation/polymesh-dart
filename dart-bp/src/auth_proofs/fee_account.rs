@@ -1,6 +1,8 @@
 use crate::Error;
 use crate::auth_proofs::account_comm_key::AccountCommitmentKeyTrait;
+use crate::auth_proofs::keys::FEE_RHO_CONTEXT_DST;
 use crate::auth_proofs::{AUTH_TXN_LABEL, DeviceTxnType, NULLIFIER_LABEL};
+use crate::poseidon_impls::poseidon_2::{Poseidon_hash_2_simple, Poseidon2Params};
 use crate::{
     ACCOUNT_COMMITMENT_LABEL, NONCE_LABEL, RE_RANDOMIZED_PATH_LABEL, TXN_CHALLENGE_LABEL,
     add_to_transcript, dst, error::Result,
@@ -8,18 +10,20 @@ use crate::{
 use ark_ec::AffineRepr;
 use ark_ec::{CurveGroup, VariableBaseMSM};
 use ark_ff::Field;
+use ark_ff::field_hashers::{DefaultFieldHasher, HashToField};
 use ark_serialize::{CanonicalDeserialize, CanonicalSerialize};
 use ark_std::UniformRand;
 use ark_std::string::ToString;
 use ark_std::vec::Vec;
 use dock_crypto_utils::randomized_mult_checker::RandomizedMultChecker;
 use dock_crypto_utils::transcript::{MerlinTranscript, Transcript};
-use polymesh_dart_common::{AssetId, Balance, MAX_FEE_BALANCE};
+use polymesh_dart_common::{AssetId, Balance, MAX_FEE_BALANCE, NullifierSkGenCounter};
 use rand_core::CryptoRngCore;
 use schnorr_pok::discrete_log::{
     PokDiscreteLogProtocol, PokPedersenCommitment, PokPedersenCommitmentProtocol,
 };
 use schnorr_pok::partial::{Partial2PokPedersenCommitment, PartialPokDiscreteLog};
+use sha2::Sha256;
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
 // For new fee account commitment, auth proof will prove
@@ -290,38 +294,53 @@ pub struct FeeAccountState<G: AffineRepr> {
     mocktopus::macros::mockable
 )]
 impl<G: AffineRepr> FeeAccountState<G> {
+    /// Returns `(FeeAccountState, rho_randomness)` where `rho_randomness` is needed for the registration proof.
     pub fn new<R: CryptoRngCore>(
         rng: &mut R,
         pk: G,
         balance: Balance,
         asset_id: AssetId,
-    ) -> Result<Self> {
-        let rho = G::ScalarField::rand(rng);
+        counter: NullifierSkGenCounter,
+        poseidon_config: &Poseidon2Params<G::ScalarField>,
+    ) -> Result<(Self, G::ScalarField)> {
         let randomness = G::ScalarField::rand(rng);
-        Self::new_given_randomness(pk, balance, asset_id, rho, randomness)
+        let rho_randomness = G::ScalarField::rand(rng);
+        let state = Self::new_given_randomness(
+            pk,
+            balance,
+            asset_id,
+            counter,
+            randomness,
+            rho_randomness,
+            poseidon_config,
+        )?;
+        Ok((state, rho_randomness))
     }
 
-    /// Registered state with `rho = initial_rho` and `randomness = initial_randomness`.
+    /// Registered state with `initial_randomness = randomness` and
+    /// `initial_rho = fee_initial_rho(pk, asset_id, counter, rho_randomness)`.
     pub fn new_given_randomness(
         pk: G,
         balance: Balance,
         asset_id: AssetId,
-        initial_rho: G::ScalarField,
-        initial_randomness: G::ScalarField,
+        counter: NullifierSkGenCounter,
+        randomness: G::ScalarField,
+        rho_randomness: G::ScalarField,
+        poseidon_config: &Poseidon2Params<G::ScalarField>,
     ) -> Result<Self> {
         #[cfg(not(feature = "ignore_prover_input_sanitation"))]
         if balance > MAX_FEE_BALANCE {
             return Err(Error::AmountTooLarge(balance));
         }
-
+        let initial_rho = fee_initial_rho(&pk, asset_id, counter, rho_randomness, poseidon_config)?;
         Ok(Self {
             pk,
             balance,
             asset_id,
             initial_rho,
-            initial_randomness,
+            initial_randomness: randomness,
             rho: initial_rho,
-            randomness: initial_randomness,
+            randomness,
         })
     }
 
@@ -439,29 +458,73 @@ pub fn has_large_multiplicative_order<F: Field>(x: F, smooth_order: &[u64]) -> b
     !x.is_zero() && !x.pow(smooth_order).is_one()
 }
 
+/// `hash_to_field` of [RFC 9380 Section 5.2](https://www.rfc-editor.org/rfc/rfc9380.html#section-5.2)
+/// with `expand_message_xmd` over SHA-256 and domain `FEE_RHO_CONTEXT_DST`, of
+/// `compressed(pk) || asset_id || counter` with little-endian integers. Rejects `pk` at identity.
+pub fn fee_rho_context<G: AffineRepr>(
+    pk: &G,
+    asset_id: AssetId,
+    counter: NullifierSkGenCounter,
+) -> Result<G::ScalarField> {
+    if pk.is_zero() {
+        return Err(Error::PointAtIdentity);
+    }
+    let mut msg = Vec::new();
+    pk.serialize_compressed(&mut msg)?;
+    msg.extend(asset_id.to_le_bytes());
+    msg.extend(counter.to_le_bytes());
+    let hasher =
+        <DefaultFieldHasher<Sha256> as HashToField<G::ScalarField>>::new(FEE_RHO_CONTEXT_DST);
+    let [ctx] = hasher.hash_to_field::<1>(&msg);
+    Ok(ctx)
+}
+
+/// `initial_rho = Poseidon2(rho_randomness, fee_rho_context(pk, asset_id, counter))`.
+pub fn fee_initial_rho<G: AffineRepr>(
+    pk: &G,
+    asset_id: AssetId,
+    counter: NullifierSkGenCounter,
+    rho_randomness: G::ScalarField,
+    poseidon_config: &Poseidon2Params<G::ScalarField>,
+) -> Result<G::ScalarField> {
+    let ctx = fee_rho_context(pk, asset_id, counter)?;
+    Poseidon_hash_2_simple::<G::ScalarField>(rho_randomness, ctx, poseidon_config)
+}
+
 /// Commitment to the new fee account `FeeAccountState::new_given_randomness` builds. Rejects unless
 /// both `initial_rho` and `initial_randomness` have `has_large_multiplicative_order`. For
 /// `PALLAS_FR_SMOOTH_ORDER` their orders are then at least `10^7`, so the nullifiers
 /// `g_current_rho * initial_rho^k` and blindings `initial_randomness^k` don't repeat within `10^7`
-/// state changes. The device computes it from the `initial_rho` and `initial_randomness` it derives
+/// state changes. The device computes it from the `randomness` and `rho_randomness` it derives
 /// and binds it to its auth proof.
 pub fn fee_registration_account_commitment<G: AffineRepr>(
     pk: &G,
     asset_id: AssetId,
     balance: Balance,
-    initial_rho: G::ScalarField,
-    initial_randomness: G::ScalarField,
+    counter: NullifierSkGenCounter,
+    randomness: G::ScalarField,
+    rho_randomness: G::ScalarField,
+    poseidon_config: &Poseidon2Params<G::ScalarField>,
     smooth_order: &[u64],
     account_comm_key: &impl AccountCommitmentKeyTrait<G>,
 ) -> Result<FeeAccountStateCommitment<G>> {
+    let state = FeeAccountState::new_given_randomness(
+        *pk,
+        balance,
+        asset_id,
+        counter,
+        randomness,
+        rho_randomness,
+        poseidon_config,
+    )?;
     #[cfg(not(feature = "ignore_prover_input_sanitation"))]
     {
-        if !has_large_multiplicative_order(initial_rho, smooth_order) {
+        if !has_large_multiplicative_order(state.initial_rho, smooth_order) {
             return Err(Error::ProofGenerationError(
                 "initial_rho has small multiplicative order".to_string(),
             ));
         }
-        if !has_large_multiplicative_order(initial_randomness, smooth_order) {
+        if !has_large_multiplicative_order(state.initial_randomness, smooth_order) {
             return Err(Error::ProofGenerationError(
                 "initial_randomness has small multiplicative order".to_string(),
             ));
@@ -470,6 +533,5 @@ pub fn fee_registration_account_commitment<G: AffineRepr>(
     #[cfg(feature = "ignore_prover_input_sanitation")]
     let _ = smooth_order;
 
-    FeeAccountState::new_given_randomness(*pk, balance, asset_id, initial_rho, initial_randomness)?
-        .commit(account_comm_key)
+    state.commit(account_comm_key)
 }

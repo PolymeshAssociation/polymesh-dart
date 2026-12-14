@@ -130,4 +130,25 @@ impl<T: DartLimits> KeyDistributionProof<T> {
         let enc_gen = dart_gens().leg_asset_value_gen().into_group();
         Ok(proof.decrypt(recipient_index, sk_enc, enc_gen)?)
     }
+
+    /// Decrypt the distributed secret key with `recipient_key`, returning the distributed key
+    /// pair. Errors with `NotAParty` when `recipient_key.public` is not among the recipients,
+    /// and with `InconsistentKeyPair` when the decrypted secret does not match `public_key`.
+    pub fn decrypt_for_recipient(
+        &self,
+        recipient_key: &EncryptionKeyPair,
+    ) -> Result<EncryptionKeyPair, Error> {
+        let recipient_index = self
+            .recipient_pks
+            .iter()
+            .position(|pk| pk == &recipient_key.public)
+            .ok_or(Error::NotAParty)?;
+        let sk = self.decrypt(recipient_index, &recipient_key.secret)?;
+        let pair = EncryptionKeyPair {
+            public: self.public_key.clone(),
+            secret: EncryptionSecretKey(polymesh_dart_bp::keys::DecKey(sk)),
+        };
+        pair.check_consistency()?;
+        Ok(pair)
+    }
 }

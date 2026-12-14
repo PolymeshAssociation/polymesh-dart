@@ -44,6 +44,7 @@ fn fee_proof_benchmark(c: &mut Criterion) {
                 black_box(&account_keys.acct),
                 asset_id,
                 initial_balance,
+                0,
                 ctx,
             )
             .expect("Failed to generate registration proof");
@@ -56,6 +57,7 @@ fn fee_proof_benchmark(c: &mut Criterion) {
         &account_keys.acct,
         asset_id,
         initial_balance,
+        0,
         ctx,
     )
     .expect("Failed to generate registration proof");
@@ -76,7 +78,7 @@ fn fee_proof_benchmark(c: &mut Criterion) {
     c.bench_function("FeeAccountRegistrationProof verify", |b| {
         b.iter(|| {
             reg_proof
-                .verify(black_box(ctx))
+                .verify(black_box(ctx), &mut rng)
                 .expect("Failed to verify registration proof");
         })
     });

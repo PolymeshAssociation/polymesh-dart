@@ -635,6 +635,7 @@ mod tests {
     use crate::split_types::{AffirmationDeviceRequest, AffirmationDeviceResponse};
     use ark_ec::short_weierstrass::Affine;
     use bounded_collections::BoundedVec;
+    use dock_crypto_utils::elgamal::Ciphertext;
     use polymesh_dart_common::NullifierSkGenCounter;
     use rand_core::SeedableRng;
 
@@ -1097,6 +1098,26 @@ mod tests {
 
         let recovered = proof.decrypt(0, &recipient.enc.secret).unwrap();
         assert_eq!(recovered, distributor.secret.inner().0);
+
+        let pair = proof.decrypt_for_recipient(&recipient.enc).unwrap();
+        assert_eq!(pair.public, distributor.public);
+        assert_eq!(pair.secret.inner().0, distributor.secret.inner().0);
+
+        let outsider = EncryptionKeyPair::rand(&mut rng).unwrap();
+        assert!(matches!(
+            proof.decrypt_for_recipient(&outsider),
+            Err(Error::NotAParty)
+        ));
+
+        let mut wrong_public_key = proof.clone();
+        wrong_public_key.public_key = outsider.public;
+        assert!(matches!(
+            wrong_public_key.decrypt_for_recipient(&recipient.enc),
+            Err(Error::InconsistentKeyPair {
+                key: KeyPairKind::Encryption,
+                reason: KeyPairInconsistency::Mismatch
+            })
+        ));
     }
 
     fn check_key_distribution_recipient_limit<T: DartLimits>() {
@@ -1132,6 +1153,16 @@ mod tests {
         let recovered = decoded.decrypt(index, &recipients[0].secret).unwrap();
         assert_eq!(recovered, distributor.secret.inner().0);
 
+        for recipient in &recipients[..max_recipients] {
+            let pair = decoded.decrypt_for_recipient(recipient).unwrap();
+            assert_eq!(pair.public, distributor.public);
+            assert_eq!(pair.secret.inner().0, distributor.secret.inner().0);
+        }
+        assert!(matches!(
+            decoded.decrypt_for_recipient(&recipients[max_recipients]),
+            Err(Error::NotAParty)
+        ));
+
         assert!(matches!(
             KeyDistributionProof::<T>::new(
                 &mut rng,
@@ -1159,29 +1190,41 @@ mod tests {
         let asset_id: AssetId = 0;
         let balance: Balance = 1000;
 
-        let account_state =
-            FeeAccountAssetState::new(&mut rng, &keys.acct.public, asset_id, balance).unwrap();
+        let counter = 0;
 
-        let (protocol, device_request) =
-            FeeRegHostProtocol::init(&mut rng, &keys.acct.public, &account_state, 0, ctx).unwrap();
+        let (account_state, rho_randomness) =
+            FeeAccountAssetState::new(&mut rng, &keys.acct.public, asset_id, balance, counter)
+                .unwrap();
+
+        let (protocol, device_request) = FeeRegHostProtocol::init(
+            &mut rng,
+            &keys.acct.public,
+            &account_state,
+            rho_randomness,
+            counter,
+            ctx,
+        )
+        .unwrap();
 
         let device_response = create_fee_account_registration_auth_proof_given_randomness(
             &mut rng,
             &(&keys.acct).into(),
-            account_state.current_state.initial_rho.decode().unwrap(),
             account_state
                 .current_state
                 .initial_randomness
                 .decode()
                 .unwrap(),
+            rho_randomness,
             &device_request,
             &crate::device::DeviceGenerators::from_host(),
         )
         .unwrap();
 
-        let proof = protocol.finish::<()>(&device_response).unwrap();
+        let proof = protocol
+            .finish::<_, ()>(&mut rng, &device_response)
+            .unwrap();
 
-        proof.verify(ctx).unwrap();
+        proof.verify(ctx, &mut rng).unwrap();
     }
 
     #[test]
@@ -1195,8 +1238,9 @@ mod tests {
         let topup_amount: Balance = 500;
 
         let mut account_state =
-            FeeAccountAssetState::new(&mut rng, &keys.acct.public, asset_id, initial_balance)
-                .unwrap();
+            FeeAccountAssetState::new(&mut rng, &keys.acct.public, asset_id, initial_balance, 0)
+                .unwrap()
+                .0;
 
         let mut fee_tree =
             ProverCurveTree::<FEE_ACCOUNT_TREE_L, FEE_ACCOUNT_TREE_M, FeeAccountTreeConfig>::new(
@@ -1259,8 +1303,9 @@ mod tests {
         let mut states = Vec::new();
         for k in &keys {
             let state =
-                FeeAccountAssetState::new(&mut rng, &k.acct.public, asset_id, initial_balance)
-                    .unwrap();
+                FeeAccountAssetState::new(&mut rng, &k.acct.public, asset_id, initial_balance, 0)
+                    .unwrap()
+                    .0;
             let leaf = state.current_commitment().unwrap().as_leaf_value().unwrap();
             fee_tree.insert(leaf).unwrap();
             states.push(state);
@@ -1282,6 +1327,44 @@ mod tests {
     }
 
     #[test]
+    fn test_fee_reg_batched_verify_rejects_bad_proof() {
+        // A batch with one proof whose public inputs are altered is rejected.
+        let mut rng = rand::rngs::StdRng::seed_from_u64(0);
+        let ctx = b"test-fee-reg-batched";
+        let asset_id: AssetId = 0;
+        let balance: Balance = 1000;
+
+        let keys: Vec<_> = (0..3)
+            .map(|_| AccountKeys::rand(&mut rng).unwrap())
+            .collect();
+        let registrations: Vec<_> = keys
+            .iter()
+            .map(|k| (&k.acct, asset_id, balance, 0))
+            .collect();
+        let (batched, _) =
+            BatchedFeeAccountRegistrationProof::<()>::new(&mut rng, &registrations, ctx).unwrap();
+        batched.verify(ctx, &mut rng).unwrap();
+        assert!(batched.verify(b"wrong-ctx", &mut rng).is_err());
+
+        let tamper = |f: &dyn Fn(&mut FeeAccountRegistrationProof)| {
+            let mut proofs = batched.proofs.clone().into_inner();
+            f(&mut proofs[1]);
+            BatchedFeeAccountRegistrationProof::<()> {
+                proofs: proofs.try_into().unwrap(),
+            }
+        };
+        assert!(tamper(&|p| p.amount += 1).verify(ctx, &mut rng).is_err());
+        assert!(tamper(&|p| p.counter += 1).verify(ctx, &mut rng).is_err());
+        assert!(tamper(&|p| p.asset_id += 1).verify(ctx, &mut rng).is_err());
+        let other_inner = batched.proofs[0].inner.clone();
+        assert!(
+            tamper(&|p| p.inner = other_inner.clone())
+                .verify(ctx, &mut rng)
+                .is_err()
+        );
+    }
+
+    #[test]
     fn test_fee_payment_split() {
         let mut rng = rand::thread_rng();
         let ctx = b"test-fee-payment-split";
@@ -1293,8 +1376,9 @@ mod tests {
         let payment_amount: Balance = 100;
 
         let mut fee_state =
-            FeeAccountAssetState::new(&mut rng, &keys.acct.public, asset_id, initial_balance)
-                .unwrap();
+            FeeAccountAssetState::new(&mut rng, &keys.acct.public, asset_id, initial_balance, 0)
+                .unwrap()
+                .0;
 
         let mut fee_tree =
             ProverCurveTree::<FEE_ACCOUNT_TREE_L, FEE_ACCOUNT_TREE_M, FeeAccountTreeConfig>::new(
@@ -1504,11 +1588,19 @@ mod tests {
 
         let prove_and_verify = |randomness: &FeeAccountRandomnessDeviceResponse| {
             let mut rng = rand::thread_rng();
-            let account_state =
-                fee_account_state_from_pubkey_given_randomness(&pk, asset_id, balance, randomness)
-                    .unwrap();
-            let (protocol, device_request) =
-                FeeRegHostProtocol::init(&mut rng, &pk, &account_state, counter, ctx).unwrap();
+            let (account_state, rho_randomness) = fee_account_state_from_pubkey_given_randomness(
+                &pk, asset_id, balance, counter, randomness,
+            )
+            .unwrap();
+            let (protocol, device_request) = FeeRegHostProtocol::init(
+                &mut rng,
+                &pk,
+                &account_state,
+                rho_randomness,
+                counter,
+                ctx,
+            )
+            .unwrap();
             let device_response = create_fee_account_registration_auth_proof(
                 &mut rng,
                 &key,
@@ -1519,7 +1611,10 @@ mod tests {
                 &DeviceGenerators::from_host(),
             )
             .unwrap();
-            protocol.finish::<()>(&device_response).unwrap().verify(ctx)
+            protocol
+                .finish::<_, ()>(&mut rng, &device_response)
+                .unwrap()
+                .verify(ctx, &mut rng)
         };
 
         prove_and_verify(&device_randomness).unwrap();
@@ -1528,16 +1623,16 @@ mod tests {
         let host_value = || WrappedCanonical::wrap(&PallasScalar::rand(&mut rand::thread_rng()));
         for randomness in [
             FeeAccountRandomnessDeviceResponse {
-                initial_rho: host_value().unwrap(),
-                initial_randomness: host_value().unwrap(),
+                randomness: host_value().unwrap(),
+                rho_randomness: host_value().unwrap(),
             },
             FeeAccountRandomnessDeviceResponse {
-                initial_rho: device_randomness.initial_rho.clone(),
-                initial_randomness: host_value().unwrap(),
+                randomness: device_randomness.randomness.clone(),
+                rho_randomness: host_value().unwrap(),
             },
             FeeAccountRandomnessDeviceResponse {
-                initial_rho: host_value().unwrap(),
-                initial_randomness: device_randomness.initial_randomness.clone(),
+                randomness: host_value().unwrap(),
+                rho_randomness: device_randomness.rho_randomness.clone(),
             },
         ] {
             assert!(prove_and_verify(&randomness).is_err());
@@ -1682,6 +1777,136 @@ mod tests {
         assert_eq!(
             randomness,
             account_state.current_state.randomness.decode().unwrap()
+        );
+    }
+
+    fn escrowed_registration(
+        rng: &mut rand::rngs::ThreadRng,
+    ) -> (
+        AccountAssetRegistrationProof<()>,
+        AccountAssetState,
+        EncryptionKeyPair,
+        Vec<u8>,
+    ) {
+        let ctx = b"trustee-recovery";
+        let tree_params = AccountTreeConfig::parameters();
+        let keys = AccountKeys::rand(rng).unwrap();
+        let trustee = EncryptionKeyPair::rand(rng).unwrap();
+        let (proof, account_state) = AccountAssetRegistrationProof::<()>::new(
+            rng,
+            &keys,
+            1,
+            0,
+            ctx,
+            tree_params,
+            Some(trustee.public),
+        )
+        .unwrap();
+        (proof, account_state, trustee, ctx.to_vec())
+    }
+
+    #[test]
+    fn trustee_recovers_the_registration_state() {
+        let mut rng = rand::thread_rng();
+        let (proof, owner_state, trustee, ctx) = escrowed_registration(&mut rng);
+
+        let recovered = proof.recover_initial_state(&trustee.secret, &ctx).unwrap();
+        assert_eq!(recovered.current_state, owner_state.current_state);
+        assert_eq!(
+            recovered.current_commitment().unwrap(),
+            proof.account_state_commitment
+        );
+    }
+
+    #[test]
+    fn trustee_recovery_rejects_another_trustee_key() {
+        let mut rng = rand::thread_rng();
+        let (proof, _owner_state, _trustee, ctx) = escrowed_registration(&mut rng);
+        let other = EncryptionKeyPair::rand(&mut rng).unwrap();
+
+        let err = proof
+            .recover_initial_state(&other.secret, &ctx)
+            .unwrap_err();
+        assert!(
+            matches!(err, Error::EscrowChunkNotInRange(_)),
+            "got {err:?}"
+        );
+    }
+
+    #[test]
+    fn trustee_recovery_rejects_another_identity() {
+        let mut rng = rand::thread_rng();
+        let (proof, _owner_state, trustee, _ctx) = escrowed_registration(&mut rng);
+
+        let err = proof
+            .recover_initial_state(&trustee.secret, b"another-identity")
+            .unwrap_err();
+        assert!(
+            matches!(err, Error::EscrowCommitmentMismatch),
+            "got {err:?}"
+        );
+    }
+
+    #[test]
+    fn trustee_recovery_needs_an_escrow() {
+        let mut rng = rand::thread_rng();
+        let ctx = b"trustee-recovery-needs-escrow";
+        let tree_params = AccountTreeConfig::parameters();
+        let keys = AccountKeys::rand(&mut rng).unwrap();
+        let trustee = EncryptionKeyPair::rand(&mut rng).unwrap();
+        let (proof, _account_state) =
+            AccountAssetRegistrationProof::<()>::new(&mut rng, &keys, 1, 0, ctx, tree_params, None)
+                .unwrap();
+
+        let err = proof
+            .recover_initial_state(&trustee.secret, ctx)
+            .unwrap_err();
+        assert!(matches!(err, Error::NoTrusteeEscrow), "got {err:?}");
+    }
+
+    #[test]
+    fn escrow_decrypt_rejects_a_chunk_out_of_range() {
+        let mut rng = rand::thread_rng();
+        let trustee = EncryptionKeyPair::rand(&mut rng).unwrap();
+        let enc_gen = dart_gens().force_transfer_enc_gen();
+        let enc_key_gen = AccountCommitmentKeyTrait::sk_enc_gen(&dart_gens().account_comm_key());
+        let pk_t = trustee.public.get_affine().unwrap();
+        let mut escrow = EncryptedAccountState {
+            rho: EncryptedScalar {
+                ciphertexts: [(); ACCOUNT_NUM_CHUNKS].map(|_| {
+                    Ciphertext::new_given_randomness(
+                        &enc_gen,
+                        &PallasScalar::rand(&mut rng),
+                        &pk_t,
+                        &enc_key_gen,
+                    )
+                }),
+            },
+            randomness: EncryptedScalar {
+                ciphertexts: [(); ACCOUNT_NUM_CHUNKS].map(|_| {
+                    Ciphertext::new_given_randomness(
+                        &enc_gen,
+                        &PallasScalar::rand(&mut rng),
+                        &pk_t,
+                        &enc_key_gen,
+                    )
+                }),
+            },
+        };
+        // Replace rho chunk 3 with an encryption of 2^ACCOUNT_CHUNK_BITS, out of range.
+        let out_of_range =
+            (enc_gen.into_group() * PallasScalar::from(1_u64 << ACCOUNT_CHUNK_BITS)).into_affine();
+        escrow.rho.ciphertexts[3] = Ciphertext::new_given_randomness(
+            &out_of_range,
+            &PallasScalar::rand(&mut rng),
+            &pk_t,
+            &enc_key_gen,
+        );
+
+        let err = escrow.decrypt(&trustee.secret).unwrap_err();
+        assert!(
+            matches!(err, Error::EscrowChunkNotInRange(3)),
+            "got {err:?}"
         );
     }
 
@@ -2001,6 +2226,155 @@ mod tests {
         test_with_config(false, true);
         // Both legs hidden
         test_with_config(false, false);
+    }
+
+    #[test]
+    fn mediator_affirmation_keys_recovered_by_asset_keys() {
+        let mut rng = rand::rngs::StdRng::from_entropy();
+
+        let sender_keys = AccountKeys::rand(&mut rng).unwrap();
+        let receiver_keys = AccountKeys::rand(&mut rng).unwrap();
+        let med1 = AccountKeys::rand(&mut rng).unwrap();
+        let med2 = AccountKeys::rand(&mut rng).unwrap();
+        let mediators = [
+            (med1.acct.public, med1.enc.public),
+            (med2.acct.public, med2.enc.public),
+        ];
+
+        let asset = AssetState::new::<()>(0, &mediators, &[]).unwrap();
+        let mut expected = vec![med1.acct.public, med2.acct.public];
+        expected.sort();
+
+        let mut asset_tree =
+            ProverCurveTree::<ASSET_TREE_L, ASSET_TREE_M, AssetTreeConfig>::new(ASSET_TREE_HEIGHT)
+                .unwrap();
+        asset_tree.insert(asset.commitment().unwrap()).unwrap();
+        asset_tree.store_root().unwrap();
+
+        let mut leg_with = |reveal_asset_id: bool| {
+            let settlement = SettlementBuilder::<()>::new(b"test")
+                .leg(LegBuilder {
+                    sender: sender_keys.public_keys(),
+                    receiver: receiver_keys.public_keys(),
+                    asset: asset.clone(),
+                    amount: 100,
+                    config: LegConfig {
+                        reveal_asset_id,
+                        visibility: PartyVisibility::FullVisibility,
+                    },
+                    public_enc_keys: vec![],
+                })
+                .encrypt_and_prove(&mut rng, &asset_tree)
+                .unwrap();
+            settlement.legs[0].leg_enc().clone()
+        };
+
+        let leg_enc = leg_with(false);
+
+        // Neither index nor affirmation key identifies the caller's key.
+        assert!(
+            leg_enc
+                .mediator_affirmation_keys(&med1.enc, None, None)
+                .is_err()
+        );
+        let (_, role) = leg_enc
+            .try_decrypt_with_key(&med1.enc, None, None, None, None)
+            .unwrap();
+        assert_eq!(
+            leg_enc
+                .mediator_affirmation_keys(&med1.enc, role.index.map(usize::from), None)
+                .unwrap(),
+            Some(expected.clone())
+        );
+
+        // A mediator learns its index from its own affirmation key.
+        assert_eq!(
+            leg_enc
+                .mediator_affirmation_keys(&med2.enc, None, Some(&med2.acct.public))
+                .unwrap(),
+            Some(expected.clone())
+        );
+
+        // Another mediator's affirmation key works too as every mediator affirmation key is
+        // encrypted to every asset encryption key.
+        assert_eq!(
+            leg_enc
+                .mediator_affirmation_keys(&med2.enc, None, Some(&med1.acct.public))
+                .unwrap(),
+            Some(expected)
+        );
+
+        // The sender's encryption key is not an asset key, also not at an asset key's index.
+        assert!(matches!(
+            leg_enc.mediator_affirmation_keys(&sender_keys.enc, role.index.map(usize::from), None),
+            Err(Error::NotAParty)
+        ));
+
+        // An asset key at another asset key's index is rejected.
+        let (_, med2_role) = leg_enc
+            .try_decrypt_with_key(&med2.enc, None, None, None, None)
+            .unwrap();
+        assert_ne!(med2_role.index, role.index);
+        assert!(matches!(
+            leg_enc.mediator_affirmation_keys(&med1.enc, med2_role.index.map(usize::from), None),
+            Err(Error::NotAParty)
+        ));
+
+        // The sender's affirmation key is not a mediator's affirmation key.
+        assert!(
+            leg_enc
+                .mediator_affirmation_keys(&med2.enc, None, Some(&sender_keys.acct.public))
+                .is_err()
+        );
+
+        // A revealed-asset leg holds no mediator entries.
+        let revealed = leg_with(true);
+        assert_eq!(
+            revealed
+                .mediator_affirmation_keys(&med1.enc, None, None)
+                .unwrap(),
+            None
+        );
+
+        // Asset with auditors but no mediators.
+        let auditor = AccountKeys::rand(&mut rng).unwrap();
+        let asset_no_mediators = AssetState::new::<()>(1, &[], &[auditor.enc.public]).unwrap();
+        asset_tree
+            .insert(asset_no_mediators.commitment().unwrap())
+            .unwrap();
+        asset_tree.store_root().unwrap();
+        let settlement = SettlementBuilder::<()>::new(b"test")
+            .leg(LegBuilder {
+                sender: sender_keys.public_keys(),
+                receiver: receiver_keys.public_keys(),
+                asset: asset_no_mediators,
+                amount: 100,
+                config: LegConfig {
+                    reveal_asset_id: false,
+                    visibility: PartyVisibility::FullVisibility,
+                },
+                public_enc_keys: vec![],
+            })
+            .encrypt_and_prove(&mut rng, &asset_tree)
+            .unwrap();
+        let leg_enc = settlement.legs[0].leg_enc().clone();
+        assert!(!leg_enc.is_asset_id_revealed().unwrap());
+
+        let (_, role) = leg_enc
+            .try_decrypt_with_key(&auditor.enc, None, None, None, None)
+            .unwrap();
+        assert_eq!(
+            leg_enc
+                .mediator_affirmation_keys(&auditor.enc, role.index.map(usize::from), None)
+                .unwrap(),
+            Some(Vec::new())
+        );
+        // A non-asset key at the auditor's index is still rejected.
+        assert!(
+            leg_enc
+                .mediator_affirmation_keys(&sender_keys.enc, role.index.map(usize::from), None)
+                .is_err()
+        );
     }
 
     #[test]
@@ -2698,7 +3072,11 @@ mod tests {
             .collect();
         let states: Vec<_> = keys
             .iter()
-            .map(|k| FeeAccountAssetState::new(&mut rng, &k.acct.public, 0, 1000).unwrap())
+            .map(|k| {
+                FeeAccountAssetState::new(&mut rng, &k.acct.public, 0, 1000, 0)
+                    .unwrap()
+                    .0
+            })
             .collect();
         // Only the first account is in the tree, so its topup proof succeeds and the second fails.
         fee_tree
