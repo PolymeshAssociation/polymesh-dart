@@ -42,7 +42,12 @@ use schnorr_pok::partial::{
     Partial2PokPedersenCommitment, PartialPokDiscreteLog, PartialSchnorrResponse,
 };
 use schnorr_pok::{SchnorrChallengeContributor, SchnorrCommitment, SchnorrResponse};
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
+
+/// `sk^{-1}`, wrapped so it zeroizes on drop.
+pub fn invert_secret_key<F: PrimeField>(sk: &F) -> Result<Zeroizing<F>> {
+    Ok(Zeroizing::new(sk.inverse().ok_or(Error::InvertingZero)?))
+}
 
 /// Re-seed an RNG to generate a new non-shared RNG.
 ///
@@ -850,9 +855,9 @@ pub(crate) fn create_bp_and_null_t_values<
     let r = if include_sk {
         let sk_enc =
             sk_enc.ok_or_else(|| Error::ProofGenerationError("sk_enc is missing".to_string()))?;
-        let sk_enc_inv = sk_enc.inverse().ok_or(Error::InvertingZero)?;
+        let sk_enc_inv = invert_secret_key(&sk_enc)?;
         wits.push(sk_enc);
-        wits.push(sk_enc_inv);
+        wits.push(*sk_enc_inv);
         blindings.push(sk_enc_blinding.ok_or_else(|| {
             Error::ProofGenerationError("sk_enc_blinding is missing".to_string())
         })?);
@@ -874,7 +879,7 @@ pub(crate) fn create_bp_and_null_t_values<
             comm_bp_blinding,
             t_null,
             t_bp,
-            Some(sk_enc_inv),
+            Some(*sk_enc_inv),
         )
     } else {
         let (comm_bp, mut vars) = prover.commit_vec(&wits, comm_bp_blinding, bp_gens);
@@ -1167,7 +1172,8 @@ pub(crate) fn generate_sigma_t_values_for_common_state_change<
         pc_gens,
         bp_gens,
     )?;
-    let sk_enc_inv = sk_enc_inv.ok_or(Error::InvertingZero)?;
+    let sk_enc_inv = sk_enc_inv
+        .ok_or_else(|| Error::ProofGenerationError("sk_enc_inv is missing".to_string()))?;
 
     // Create leg-link T-values (solo only)
     let enc_key_gen = account_comm_key.sk_enc_gen();

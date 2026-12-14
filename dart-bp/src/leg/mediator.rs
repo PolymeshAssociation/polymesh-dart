@@ -1,9 +1,9 @@
 use crate::leg::MediatorEncryption;
+use crate::util::invert_secret_key;
 use crate::{Error, NONCE_LABEL, dst, error::Result};
 use ark_ec::AffineRepr;
 use ark_ec::CurveGroup;
 use ark_ec::scalar_mul::BatchMulPreprocessing;
-use ark_ff::Field;
 use ark_serialize::{CanonicalDeserialize, CanonicalSerialize};
 use ark_std::UniformRand;
 use ark_std::string::ToString;
@@ -187,12 +187,12 @@ impl<G: AffineRepr> MediatorTxnProof<G> {
         transcript: &mut MerlinTranscript,
     ) -> Result<Self> {
         Self::add_to_transcript(transcript, accept, med_index, nonce);
-        let enc_sk_inv = enc_sk.inverse().ok_or(Error::InvertingZero)?;
+        let enc_sk_inv = invert_secret_key(&enc_sk)?;
         Zeroize::zeroize(&mut enc_sk);
         // One ring branch per encryption key, sharing `sig_key_gen` and the ciphertext `ct_med`.
         Ok(Self(CdsOr::new(
             rng,
-            enc_sk_inv,
+            *enc_sk_inv,
             mediator_sk,
             enc_key_index,
             med.ct_med,

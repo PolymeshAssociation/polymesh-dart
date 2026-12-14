@@ -185,6 +185,7 @@ impl TryFrom<BPFeeAccountState> for FeeAccountState {
 #[derive(
     Copy,
     Clone,
+    Default,
     MaxEncodedLen,
     Encode,
     Decode,
@@ -404,10 +405,10 @@ impl FeeAccountAssetState {
     /// from `init` to `finish` in this method, which needs a synchronous device step. Otherwise the
     /// caller saves `pending_state` before `init` and restores it on failure. The protocols have no
     /// abort method.
-    pub fn rollback_pending_state_on_error<T>(
+    pub fn rollback_pending_state_on_error<T, E>(
         &mut self,
-        f: impl FnOnce(&mut Self) -> Result<T, Error>,
-    ) -> Result<T, Error> {
+        f: impl FnOnce(&mut Self) -> Result<T, E>,
+    ) -> Result<T, E> {
         let pending_state = self.pending_state.clone();
         let result = f(self);
         if result.is_err() {

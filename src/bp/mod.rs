@@ -1100,6 +1100,49 @@ mod tests {
         assert_eq!(recovered, distributor.secret.inner().0);
     }
 
+    #[test]
+    fn key_distribution_decrypt_for_recipient() {
+        let mut rng = rand::thread_rng();
+        let distributor = EncryptionKeyPair::rand(&mut rng).unwrap();
+        let recipients = [
+            EncryptionKeyPair::rand(&mut rng).unwrap(),
+            EncryptionKeyPair::rand(&mut rng).unwrap(),
+        ];
+        let params = curve_tree::get_account_curve_tree_parameters();
+        let nonce = b"test-nonce";
+
+        let proof = KeyDistributionProof::<()>::new(
+            &mut rng,
+            &distributor,
+            recipients.iter().map(|r| r.public).collect(),
+            nonce,
+            params,
+        )
+        .unwrap();
+
+        for recipient in &recipients {
+            let pair = proof.decrypt_for_recipient(recipient).unwrap();
+            assert_eq!(pair.public, distributor.public);
+            assert_eq!(pair.secret.inner().0, distributor.secret.inner().0);
+        }
+
+        let outsider = EncryptionKeyPair::rand(&mut rng).unwrap();
+        assert!(matches!(
+            proof.decrypt_for_recipient(&outsider),
+            Err(Error::NotAParty)
+        ));
+
+        let mut wrong_public_key = proof.clone();
+        wrong_public_key.public_key = outsider.public;
+        assert!(matches!(
+            wrong_public_key.decrypt_for_recipient(&recipients[0]),
+            Err(Error::InconsistentKeyPair {
+                key: KeyPairKind::Encryption,
+                reason: KeyPairInconsistency::Mismatch
+            })
+        ));
+    }
+
     fn check_key_distribution_recipient_limit<T: DartLimits>() {
         let mut rng = rand::thread_rng();
         let distributor = EncryptionKeyPair::rand(&mut rng).unwrap();
@@ -2196,6 +2239,155 @@ mod tests {
         test_with_config(false, true);
         // Both legs hidden
         test_with_config(false, false);
+    }
+
+    #[test]
+    fn mediator_affirmation_keys_recovered_by_asset_keys() {
+        let mut rng = rand::rngs::StdRng::from_entropy();
+
+        let sender_keys = AccountKeys::rand(&mut rng).unwrap();
+        let receiver_keys = AccountKeys::rand(&mut rng).unwrap();
+        let med1 = AccountKeys::rand(&mut rng).unwrap();
+        let med2 = AccountKeys::rand(&mut rng).unwrap();
+        let mediators = [
+            (med1.acct.public, med1.enc.public),
+            (med2.acct.public, med2.enc.public),
+        ];
+
+        let asset = AssetState::new::<()>(0, &mediators, &[]).unwrap();
+        let mut expected = vec![med1.acct.public, med2.acct.public];
+        expected.sort();
+
+        let mut asset_tree =
+            ProverCurveTree::<ASSET_TREE_L, ASSET_TREE_M, AssetTreeConfig>::new(ASSET_TREE_HEIGHT)
+                .unwrap();
+        asset_tree.insert(asset.commitment().unwrap()).unwrap();
+        asset_tree.store_root().unwrap();
+
+        let mut leg_with = |reveal_asset_id: bool| {
+            let settlement = SettlementBuilder::<()>::new(b"test")
+                .leg(LegBuilder {
+                    sender: sender_keys.public_keys(),
+                    receiver: receiver_keys.public_keys(),
+                    asset: asset.clone(),
+                    amount: 100,
+                    config: LegConfig {
+                        reveal_asset_id,
+                        visibility: PartyVisibility::FullVisibility,
+                    },
+                    public_enc_keys: vec![],
+                })
+                .encrypt_and_prove(&mut rng, &asset_tree)
+                .unwrap();
+            settlement.legs[0].leg_enc().clone()
+        };
+
+        let leg_enc = leg_with(false);
+
+        // Neither index nor affirmation key identifies the caller's key.
+        assert!(
+            leg_enc
+                .mediator_affirmation_keys(&med1.enc, None, None)
+                .is_err()
+        );
+        let (_, role) = leg_enc
+            .try_decrypt_with_key(&med1.enc, None, None, None, None)
+            .unwrap();
+        assert_eq!(
+            leg_enc
+                .mediator_affirmation_keys(&med1.enc, role.index.map(usize::from), None)
+                .unwrap(),
+            Some(expected.clone())
+        );
+
+        // A mediator learns its index from its own affirmation key.
+        assert_eq!(
+            leg_enc
+                .mediator_affirmation_keys(&med2.enc, None, Some(&med2.acct.public))
+                .unwrap(),
+            Some(expected.clone())
+        );
+
+        // Another mediator's affirmation key works too as every mediator affirmation key is
+        // encrypted to every asset encryption key.
+        assert_eq!(
+            leg_enc
+                .mediator_affirmation_keys(&med2.enc, None, Some(&med1.acct.public))
+                .unwrap(),
+            Some(expected)
+        );
+
+        // The sender's encryption key is not an asset key, also not at an asset key's index.
+        assert!(matches!(
+            leg_enc.mediator_affirmation_keys(&sender_keys.enc, role.index.map(usize::from), None),
+            Err(Error::NotAParty)
+        ));
+
+        // An asset key at another asset key's index is rejected.
+        let (_, med2_role) = leg_enc
+            .try_decrypt_with_key(&med2.enc, None, None, None, None)
+            .unwrap();
+        assert_ne!(med2_role.index, role.index);
+        assert!(matches!(
+            leg_enc.mediator_affirmation_keys(&med1.enc, med2_role.index.map(usize::from), None),
+            Err(Error::NotAParty)
+        ));
+
+        // The sender's affirmation key is not a mediator's affirmation key.
+        assert!(
+            leg_enc
+                .mediator_affirmation_keys(&med2.enc, None, Some(&sender_keys.acct.public))
+                .is_err()
+        );
+
+        // A revealed-asset leg holds no mediator entries.
+        let revealed = leg_with(true);
+        assert_eq!(
+            revealed
+                .mediator_affirmation_keys(&med1.enc, None, None)
+                .unwrap(),
+            None
+        );
+
+        // Asset with auditors but no mediators.
+        let auditor = AccountKeys::rand(&mut rng).unwrap();
+        let asset_no_mediators = AssetState::new::<()>(1, &[], &[auditor.enc.public]).unwrap();
+        asset_tree
+            .insert(asset_no_mediators.commitment().unwrap())
+            .unwrap();
+        asset_tree.store_root().unwrap();
+        let settlement = SettlementBuilder::<()>::new(b"test")
+            .leg(LegBuilder {
+                sender: sender_keys.public_keys(),
+                receiver: receiver_keys.public_keys(),
+                asset: asset_no_mediators,
+                amount: 100,
+                config: LegConfig {
+                    reveal_asset_id: false,
+                    visibility: PartyVisibility::FullVisibility,
+                },
+                public_enc_keys: vec![],
+            })
+            .encrypt_and_prove(&mut rng, &asset_tree)
+            .unwrap();
+        let leg_enc = settlement.legs[0].leg_enc().clone();
+        assert!(!leg_enc.is_asset_id_revealed().unwrap());
+
+        let (_, role) = leg_enc
+            .try_decrypt_with_key(&auditor.enc, None, None, None, None)
+            .unwrap();
+        assert_eq!(
+            leg_enc
+                .mediator_affirmation_keys(&auditor.enc, role.index.map(usize::from), None)
+                .unwrap(),
+            Some(Vec::new())
+        );
+        // A non-asset key at the auditor's index is still rejected.
+        assert!(
+            leg_enc
+                .mediator_affirmation_keys(&sender_keys.enc, role.index.map(usize::from), None)
+                .is_err()
+        );
     }
 
     #[test]

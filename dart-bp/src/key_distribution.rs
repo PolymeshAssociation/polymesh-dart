@@ -3,10 +3,10 @@ use crate::add_to_transcript;
 use crate::discrete_log::solve_discrete_log_precomputed;
 use crate::dst;
 use crate::error::*;
-use crate::util::{bp_gens_for_vec_commitment, handle_verification_tuple};
+use crate::util::{bp_gens_for_vec_commitment, handle_verification_tuple, invert_secret_key};
 use crate::{NONCE_LABEL, TXN_CHALLENGE_LABEL};
 use ark_ec::{AffineRepr, CurveGroup, VariableBaseMSM};
-use ark_ff::{Field, PrimeField, Zero};
+use ark_ff::{PrimeField, Zero};
 use ark_serialize::{CanonicalDeserialize, CanonicalSerialize};
 use ark_std::{UniformRand, format, vec, vec::Vec};
 use bulletproofs::r1cs::{ConstraintSystem, Prover, R1CSProof, Verifier};
@@ -451,7 +451,7 @@ impl<G: AffineRepr, const CHUNK_BITS: usize, const NUM_CHUNKS: usize>
             return Err(Error::InvalidRecipientIndex);
         }
 
-        let mut sk_enc_inv = sk_enc.inverse().ok_or(Error::InvertingZero)?;
+        let sk_enc_inv = invert_secret_key(sk_enc)?;
 
         let max = 1_u64 << CHUNK_BITS;
         let chunks = self
@@ -460,14 +460,12 @@ impl<G: AffineRepr, const CHUNK_BITS: usize, const NUM_CHUNKS: usize>
             .enumerate()
             .map(|(i, &c)| {
                 let eph_pk = self.recipient_cts[recipient_index][i];
-                let enc_sk_i = c.into_group() - (eph_pk.into_group() * sk_enc_inv);
+                let enc_sk_i = c.into_group() - (eph_pk.into_group() * *sk_enc_inv);
                 solve_discrete_log_precomputed(max, enc_gen, enc_sk_i)
                     .map(|d| G::ScalarField::from(d))
                     .ok_or_else(|| Error::SolvingDiscreteLogFailed(i))
             })
             .collect::<Vec<_>>();
-
-        sk_enc_inv.zeroize();
 
         let powers = powers_of_base::<G::ScalarField, CHUNK_BITS, NUM_CHUNKS>();
         let mut reconstructed = G::ScalarField::zero();

@@ -1,12 +1,13 @@
 use crate::account::{AccountCommitmentKeyTrait, AccountState, AccountStateCommitment};
 use crate::dst;
 use crate::leg::LegEncryption;
+use crate::util::invert_secret_key;
 use crate::{
     ACCOUNT_COMMITMENT_LABEL, ASSET_ID_LABEL, BALANCE_LABEL, Error, ID_LABEL, NONCE_LABEL,
     PK_ENC_LABEL, PK_LABEL, TXN_CHALLENGE_LABEL, add_to_transcript, error::Result,
 };
 use ark_ec::{AffineRepr, CurveGroup};
-use ark_ff::{Field, Zero};
+use ark_ff::Zero;
 use ark_serialize::{CanonicalDeserialize, CanonicalSerialize};
 use ark_std::UniformRand;
 use ark_std::collections::BTreeSet;
@@ -475,8 +476,8 @@ impl<G: AffineRepr> PobWithAnyoneProof<G> {
             &account_comm_key.sk_enc_gen(),
         );
 
-        let sk_enc_inv = sk_enc.inverse().ok_or(Error::InvertingZero)?;
-        let t_enc_key_gen = PokDiscreteLogProtocol::init(sk_enc_inv, sk_enc_inv_blinding, &pk_enc);
+        let sk_enc_inv = invert_secret_key(&sk_enc)?;
+        let t_enc_key_gen = PokDiscreteLogProtocol::init(*sk_enc_inv, sk_enc_inv_blinding, &pk_enc);
 
         // For proving correctness of twisted Elgamal ciphertext of asset-id in each leg: `C_{at} - h * at = S[3] * sk_en^{-1}`
         let mut t_asset_id = Vec::with_capacity(num_pending_txns);
@@ -502,13 +503,13 @@ impl<G: AffineRepr> PobWithAnyoneProof<G> {
                 enc_total_recv += legs[i].ct_amount();
 
                 t_participant.push(PokDiscreteLogProtocol::init(
-                    sk_enc_inv,
+                    *sk_enc_inv,
                     sk_enc_inv_blinding,
                     &legs[i].leg_enc_core_and_eph_keys.eph_pk_r.r2,
                 ));
 
                 t_participant_prime.push(PokDiscreteLogProtocol::init(
-                    sk_enc_inv,
+                    *sk_enc_inv,
                     sk_enc_inv_blinding,
                     &legs[i].leg_enc_core_and_eph_keys.eph_pk_r.r6,
                 ));
@@ -521,13 +522,13 @@ impl<G: AffineRepr> PobWithAnyoneProof<G> {
                 enc_total_send += legs[i].ct_amount();
 
                 t_participant.push(PokDiscreteLogProtocol::init(
-                    sk_enc_inv,
+                    *sk_enc_inv,
                     sk_enc_inv_blinding,
                     &legs[i].leg_enc_core_and_eph_keys.eph_pk_s.r1,
                 ));
 
                 t_participant_prime.push(PokDiscreteLogProtocol::init(
-                    sk_enc_inv,
+                    *sk_enc_inv,
                     sk_enc_inv_blinding,
                     &legs[i].leg_enc_core_and_eph_keys.eph_pk_s.r5,
                 ));
@@ -542,7 +543,7 @@ impl<G: AffineRepr> PobWithAnyoneProof<G> {
 
             t_asset_id.push((!legs[i].is_asset_id_revealed()).then(|| {
                 PokDiscreteLogProtocol::init(
-                    sk_enc_inv,
+                    *sk_enc_inv,
                     sk_enc_inv_blinding,
                     eph_pk_bases_for_asset_id[i].as_ref().unwrap(),
                 )
@@ -554,11 +555,19 @@ impl<G: AffineRepr> PobWithAnyoneProof<G> {
 
         // Proving knowledge of sk_en^{-1} in \sum{C_v} - h * \sum{v} = \sum{S[2]} * sk_en^{-1} where prover is sender. \sum{v} is the total sent amount in the legs
         let t_sent_amount = (!sender_in_leg_indices.is_empty()).then(|| {
-            PokDiscreteLogProtocol::init(sk_enc_inv, sk_enc_inv_blinding, &eph_pk_amount_total_send)
+            PokDiscreteLogProtocol::init(
+                *sk_enc_inv,
+                sk_enc_inv_blinding,
+                &eph_pk_amount_total_send,
+            )
         });
         // Proving knowledge of sk_en^{-1} in \sum{C_v} - h * \sum{v} = \sum{R[2]} * sk_en^{-1} where prover is receiver. \sum{v} is the total received amount in the legs
         let t_recv_amount = (!receiver_in_leg_indices.is_empty()).then(|| {
-            PokDiscreteLogProtocol::init(sk_enc_inv, sk_enc_inv_blinding, &eph_pk_amount_total_recv)
+            PokDiscreteLogProtocol::init(
+                *sk_enc_inv,
+                sk_enc_inv_blinding,
+                &eph_pk_amount_total_recv,
+            )
         });
 
         t_acc.challenge_contribution(dst::POB_ACC, &mut transcript)?;

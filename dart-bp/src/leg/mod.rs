@@ -15,7 +15,7 @@ pub use self::leg_proof::LegCreationProof;
 pub use self::mediator::MediatorTxnProof;
 use crate::batch_decrypt::batch_decrypt_points;
 use crate::discrete_log::{solve_discrete_log_precomputed, solve_discrete_log_precomputed_batch};
-use crate::util::bp_gens_for_vec_commitment;
+use crate::util::{bp_gens_for_vec_commitment, invert_secret_key};
 use crate::{Error, error::Result};
 use ark_ec::scalar_mul::glv::GLVConfig;
 use ark_ec::short_weierstrass::{Affine, Projective, SWCurveConfig};
@@ -424,22 +424,24 @@ impl<F: PrimeField, G: AffineRepr<ScalarField = F>> MediatorEncryption<G> {
     /// Recover the mediator's affirmation key from `ct_med` using the mediator's encryption key
     /// `sk_enc` and its `index` in `eph_pk_med_keys`.
     pub fn affirmation_key(&self, sk_enc: &F, index: usize) -> Result<G> {
+        let sk_enc_inv = invert_secret_key(sk_enc)?;
+        self.affirmation_key_given_sk_inv(&sk_enc_inv, index)
+    }
+
+    /// Same as [`Self::affirmation_key`] but takes `sk_enc_inv = sk_enc^{-1}`.
+    pub fn affirmation_key_given_sk_inv(&self, sk_enc_inv: &F, index: usize) -> Result<G> {
         let eph_pk = self
             .eph_pk_med_keys
             .get(index)
             .ok_or(Error::InvalidKeyIndex(index))?;
-        let mut sk_enc_inv = sk_enc.inverse().ok_or(Error::InvertingZero)?;
         let r_enc_gen = *eph_pk * sk_enc_inv;
-        sk_enc_inv.zeroize();
         Ok((self.ct_med.into_group() - r_enc_gen).into_affine())
     }
 
     /// First index whose decryption under `sk_enc` equals `affirmation_key`.
     pub fn find_key_index(&self, sk_enc: &F, affirmation_key: &G) -> Result<usize> {
-        let mut sk_enc_inv = sk_enc.inverse().ok_or(Error::InvertingZero)?;
-        let idx = self.find_key_index_given_sk_inv(&sk_enc_inv, affirmation_key);
-        sk_enc_inv.zeroize();
-        idx
+        let sk_enc_inv = invert_secret_key(sk_enc)?;
+        self.find_key_index_given_sk_inv(&sk_enc_inv, affirmation_key)
     }
 
     /// Same as [`Self::find_key_index`] but takes `sk_enc_inv = sk_enc^{-1}`.
@@ -869,11 +871,10 @@ impl<F: PrimeField, G: AffineRepr<ScalarField = F>> LegEncryption<G> {
 
     /// Whether `pk_enc`'s holder is this leg's sender, receiver, both, or neither.
     pub fn identify_role(&self, sk_enc: &F, pk_enc: G) -> Result<Option<Role>> {
-        let mut sk_inv = sk_enc.inverse().ok_or(Error::InvertingZero)?;
+        let sk_inv = invert_secret_key(sk_enc)?;
         let keys = &self.leg_enc_core_and_eph_keys;
         let sender = Self::decrypt_element_with_sk_inv(&sk_inv, keys.core.ct_s, keys.eph_pk_s.r1);
         let receiver = Self::decrypt_element_with_sk_inv(&sk_inv, keys.core.ct_r, keys.eph_pk_r.r2);
-        sk_inv.zeroize();
         let pk_enc = pk_enc.into_group();
         Ok(Role::from_matches(sender == pk_enc, receiver == pk_enc))
     }

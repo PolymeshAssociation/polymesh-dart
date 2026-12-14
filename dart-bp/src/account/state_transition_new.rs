@@ -4428,8 +4428,9 @@ mod tests {
 
         // Make the auth proof use Eve's account key and Alice's inverse key.
         let sk_enc_inv_alice = sk_a_e.0.inverse().unwrap();
-        AuthProofAffirmation::<ark_pallas::Affine>::sk_enc_inverse
-            .mock_safe(move |_sk_enc| MockResult::Return(Ok(sk_enc_inv_alice)));
+        AuthProofAffirmation::<ark_pallas::Affine>::sk_enc_inverse.mock_safe(move |_sk_enc| {
+            MockResult::Return(Ok(zeroize::Zeroizing::new(sk_enc_inv_alice)))
+        });
         let auth_proof = AuthProofAffirmation::new(
             &mut rng,
             sk_e.0,
