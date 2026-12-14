@@ -739,8 +739,9 @@ impl<G: AffineRepr> PobWithAnyoneProof<G> {
         )
     }
 
-    /// The calls must first ensure that `legs` are unique and actually pending (check their status from chain)
-    /// as the following assumes these to be true
+    /// The calls must first ensure that `legs` are unique per role and actually pending (check their status from chain)
+    /// as the following assumes these to be true. A leg whose sender and receiver are both this account is listed
+    /// twice, once at an index in `sender_in_leg_indices` and once at an index in `receiver_in_leg_indices`.
     pub fn verify_with_given_transcript(
         &self,
         asset_id: AssetId,
@@ -2067,6 +2068,141 @@ mod tests {
                     "ct_participant_prime is identity"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn pob_with_anyone_same_sender_and_receiver_leg() {
+        let mut rng = rand::thread_rng();
+
+        let account_comm_key = setup_comm_key(b"testing");
+
+        let enc_key_gen = account_comm_key.sk_enc_gen();
+        let enc_gen = PallasA::rand(&mut rng);
+
+        let (((sk, pk), (sk_e, pk_e)), ((_, _), (_, pk_e_other)), ((_, _), (_, pk_a_e))) =
+            setup_keys(&mut rng, account_comm_key.sk_gen(), enc_key_gen);
+
+        let asset_id = 1;
+        let (recv_amount, sent_amount, self_amount) = (10u64, 20u64, 30u64);
+        let nonce = b"test-nonce";
+
+        for config in [
+            LegEncConfig::default(),
+            LegEncConfig {
+                visibility: PartyVisibility::FullVisibility,
+                reveal_asset_id: true,
+            },
+        ] {
+            let encrypt = |rng: &mut _, s: PallasA, r: PallasA, amount: u64| {
+                Leg::new(s, r, amount, asset_id, vec![pk_a_e.0], vec![], vec![])
+                    .unwrap()
+                    .encrypt(rng, config.clone(), enc_key_gen, enc_gen)
+                    .unwrap()
+                    .0
+            };
+            let recv_leg = encrypt(&mut rng, pk_e_other.0, pk_e.0, recv_amount);
+            let sent_leg = encrypt(&mut rng, pk_e.0, pk_e_other.0, sent_amount);
+            let self_leg = encrypt(&mut rng, pk_e.0, pk_e.0, self_amount);
+
+            let legs = vec![recv_leg, self_leg.clone(), sent_leg.clone(), self_leg];
+            let sender_in_leg_indices = BTreeSet::from([1, 2]);
+            let receiver_in_leg_indices = BTreeSet::from([0, 3]);
+            let pending_sent_amount = sent_amount + self_amount;
+            let pending_recv_amount = recv_amount + self_amount;
+
+            let id = PallasFr::rand(&mut rng);
+            let (mut account, _, _, _) = new_account(&mut rng, asset_id, pk, pk_e, id.clone());
+            account.balance = 1000;
+            account.counter = legs.len() as PendingTxnCounter;
+            let account_comm = account.commit(account_comm_key.clone()).unwrap();
+
+            let proof = PobWithAnyoneProof::new(
+                &mut rng,
+                sk.0,
+                sk_e.0,
+                &account,
+                account_comm.clone(),
+                legs.clone(),
+                sender_in_leg_indices.clone(),
+                receiver_in_leg_indices.clone(),
+                pending_sent_amount,
+                pending_recv_amount,
+                nonce,
+                account_comm_key.clone(),
+                enc_gen,
+            )
+            .unwrap();
+
+            proof
+                .verify(
+                    asset_id,
+                    account.balance,
+                    account.counter,
+                    id,
+                    &pk.0,
+                    &pk_e.0,
+                    account_comm,
+                    legs,
+                    sender_in_leg_indices,
+                    receiver_in_leg_indices,
+                    pending_sent_amount,
+                    pending_recv_amount,
+                    nonce,
+                    account_comm_key.clone(),
+                    enc_gen,
+                )
+                .unwrap();
+
+            // A leg where the account is only the sender cannot be listed in both roles.
+            let legs = vec![sent_leg.clone(), sent_leg];
+            let sender_in_leg_indices = BTreeSet::from([0]);
+            let receiver_in_leg_indices = BTreeSet::from([1]);
+
+            let id = PallasFr::rand(&mut rng);
+            let (mut account, _, _, _) = new_account(&mut rng, asset_id, pk, pk_e, id.clone());
+            account.balance = 1000;
+            account.counter = legs.len() as PendingTxnCounter;
+            let account_comm = account.commit(account_comm_key.clone()).unwrap();
+
+            let proof = PobWithAnyoneProof::new(
+                &mut rng,
+                sk.0,
+                sk_e.0,
+                &account,
+                account_comm.clone(),
+                legs.clone(),
+                sender_in_leg_indices.clone(),
+                receiver_in_leg_indices.clone(),
+                sent_amount,
+                sent_amount,
+                nonce,
+                account_comm_key.clone(),
+                enc_gen,
+            )
+            .unwrap();
+
+            assert!(
+                proof
+                    .verify(
+                        asset_id,
+                        account.balance,
+                        account.counter,
+                        id,
+                        &pk.0,
+                        &pk_e.0,
+                        account_comm,
+                        legs,
+                        sender_in_leg_indices,
+                        receiver_in_leg_indices,
+                        sent_amount,
+                        sent_amount,
+                        nonce,
+                        account_comm_key.clone(),
+                        enc_gen,
+                    )
+                    .is_err()
+            );
         }
     }
 }

@@ -2,7 +2,6 @@ use crate::dst;
 use crate::error::Result;
 use crate::leg::leg_proof::{
     ensure_eph_key_not_identity, ensure_participant_prime_cts_not_identity,
-    ensure_sender_receiver_not_same,
 };
 use crate::leg::{Leg, LegEncryption, LegEncryptionRandomness};
 use crate::util::{bp_gens_for_vec_commitment, handle_verification_tuple};
@@ -852,8 +851,6 @@ impl<G: SWCurveConfig> PublicAssetLegCreationProof<G> {
             )));
         }
 
-        ensure_sender_receiver_not_same(&leg_enc, Error::ProofVerificationError)?;
-
         ensure_eph_key_not_identity(&leg_enc, Error::ProofVerificationError)?;
 
         ensure_participant_prime_cts_not_identity(&leg_enc, Error::ProofVerificationError)?;
@@ -1550,7 +1547,6 @@ pub(crate) fn ensure_public_leg_encryption_consistent<G0: SWCurveConfig>(
             ));
         }
 
-        ensure_sender_receiver_not_same(leg_enc, Error::ProofGenerationError)?;
         ensure_eph_key_not_identity(leg_enc, Error::ProofGenerationError)?;
         ensure_participant_prime_cts_not_identity(leg_enc, Error::ProofGenerationError)?;
         Ok(())
@@ -2177,6 +2173,83 @@ mod tests {
                 .is_err(),
             "registry-key lookup is the sole guard: wrong key set must be rejected"
         );
+    }
+
+    #[test]
+    fn public_asset_leg_proof_same_sender_and_receiver() {
+        let mut rng = rand::thread_rng();
+
+        let label = b"test";
+        let enc_key_gen = hash_to_pallas(label, b"enc-key-g").into();
+        let enc_gen = hash_to_pallas(label, b"enc-key-h").into();
+
+        let leaf_level_pc_gens = PedersenGens::<Affine<PallasConfig>>::default();
+        let leaf_level_bp_gens = BulletproofGens::<Affine<PallasConfig>>::new(1 << 13, 1);
+
+        let (_, pk_e) = keygen_enc(&mut rng, enc_key_gen);
+        let enc_keys = vec![keygen_enc(&mut rng, enc_key_gen).1.0];
+        let public_enc_keys = vec![keygen_enc(&mut rng, enc_key_gen).1.0];
+
+        let amount = 100;
+        let asset_id = 1;
+        let nonce = b"test-nonce";
+
+        let leg = Leg::new(
+            pk_e.0,
+            pk_e.0,
+            amount,
+            asset_id,
+            enc_keys.clone(),
+            vec![],
+            public_enc_keys.clone(),
+        )
+        .unwrap();
+
+        for visibility in [
+            PartyVisibility::FullVisibility,
+            PartyVisibility::NoVisibility,
+            PartyVisibility::OnlySenderSeesReceiver,
+            PartyVisibility::OnlyReceiverSeesSender,
+        ] {
+            let (leg_enc, leg_enc_rand) = leg
+                .encrypt(
+                    &mut rng,
+                    LegEncConfig {
+                        visibility,
+                        reveal_asset_id: true,
+                    },
+                    enc_key_gen,
+                    enc_gen,
+                )
+                .unwrap();
+            let proof = PublicAssetLegCreationProof::<PallasConfig>::new(
+                &mut rng,
+                leg.clone(),
+                leg_enc.clone(),
+                leg_enc_rand,
+                nonce,
+                &leaf_level_pc_gens,
+                &leaf_level_bp_gens,
+                enc_key_gen,
+                enc_gen,
+            )
+            .unwrap();
+            proof
+                .verify(
+                    &mut rng,
+                    leg_enc,
+                    asset_id,
+                    enc_keys.clone(),
+                    public_enc_keys.clone(),
+                    nonce,
+                    &leaf_level_pc_gens,
+                    &leaf_level_bp_gens,
+                    enc_key_gen,
+                    enc_gen,
+                    None,
+                )
+                .unwrap();
+        }
     }
 
     #[cfg(feature = "nightly_mocking_tests")]

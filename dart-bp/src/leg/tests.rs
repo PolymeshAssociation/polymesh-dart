@@ -549,11 +549,12 @@ fn batch_identify_role() {
     let enc_keys = vec![keygen_enc(&mut rng, enc_key_gen).1.0];
     let med_keys = vec![keygen_sig(&mut rng, sig_key_gen).1.0];
 
-    // (sender pk, receiver pk, visibility): A sends to B, B sends to A, B sends to C.
+    // (sender pk, receiver pk, visibility): A sends to B, B sends to A, B sends to C, A sends to A.
     let legs_desc = [
         (pk_a.0, pk_b.0, PartyVisibility::FullVisibility),
         (pk_b.0, pk_a.0, PartyVisibility::NoVisibility),
         (pk_b.0, pk_c.0, PartyVisibility::OnlySenderSeesReceiver),
+        (pk_a.0, pk_a.0, PartyVisibility::NoVisibility),
     ];
 
     let legs = legs_desc
@@ -587,16 +588,24 @@ fn batch_identify_role() {
     let roles_a = LegEncryption::batch_identify_role(&legs, &sk_a.0, pk_a.0).unwrap();
     assert_eq!(
         roles_a,
-        vec![Some(Role::Sender), Some(Role::Receiver), None]
+        vec![
+            Some(Role::Sender),
+            Some(Role::Receiver),
+            None,
+            Some(Role::Both)
+        ]
     );
+    for (leg, role) in legs.iter().zip(&roles_a) {
+        assert_eq!(leg.identify_role(&sk_a.0, pk_a.0).unwrap(), *role);
+    }
 
     let roles_c = LegEncryption::batch_identify_role(&legs, &sk_c.0, pk_c.0).unwrap();
-    assert_eq!(roles_c, vec![None, None, Some(Role::Receiver)]);
+    assert_eq!(roles_c, vec![None, None, Some(Role::Receiver), None]);
 
     // A party unrelated to every leg matches nothing.
     let (sk_d, pk_d) = keygen_enc(&mut rng, enc_key_gen);
     let roles_d = LegEncryption::batch_identify_role(&legs, &sk_d.0, pk_d.0).unwrap();
-    assert_eq!(roles_d, vec![None, None, None]);
+    assert_eq!(roles_d, vec![None, None, None, None]);
 
     // Empty batch.
     let roles_empty = LegEncryption::<PallasA>::batch_identify_role(&[], &sk_a.0, pk_a.0).unwrap();
@@ -713,7 +722,7 @@ fn batch_decrypt_legs() {
         let role = leg_enc.identify_role(&sk_a.0, pk_a.0).unwrap();
         assert_eq!(role, scanned.get(&(i as u32)).map(|(role, ..)| *role));
         match scanned.get(&(i as u32)) {
-            Some(&(Role::Sender, asset_id, amount)) => {
+            Some(&(Role::Sender | Role::Both, asset_id, amount)) => {
                 let (_, _, a_id, amt) = leg_enc.decrypt_as_sender(&sk_a.0, enc_gen).unwrap();
                 assert_eq!((a_id, amt), (asset_id, amount));
             }
@@ -4187,6 +4196,227 @@ fn leaf_suffix() {
         assert!(short_params.count_gen().is_err());
         assert!(short_params.leaf_suffix(0, 0).is_err());
         assert!(AssetData::new(1, vec![], vec![], &short_params).is_err());
+    }
+}
+
+#[test]
+fn same_sender_and_receiver_leg_decryption() {
+    let mut rng = rand::thread_rng();
+
+    let label = b"same-sender-and-receiver-test";
+    let sig_key_gen = hash_to_pallas(label, b"sig-key-g").into_affine();
+    let enc_key_gen = hash_to_pallas(label, b"enc-key-g").into_affine();
+    let enc_gen = hash_to_pallas(label, b"enc-key-h").into_affine();
+
+    let (sk_a, pk_a) = keygen_enc(&mut rng, enc_key_gen);
+    let (sk_b, pk_b) = keygen_enc(&mut rng, enc_key_gen);
+    let (sk_enc, pk_enc) = keygen_enc(&mut rng, enc_key_gen);
+    let med_keys = vec![keygen_sig(&mut rng, sig_key_gen).1.0];
+
+    let asset_id = 3;
+    let amount = 1234;
+    let leg = Leg::new(
+        pk_a.0,
+        pk_a.0,
+        amount,
+        asset_id,
+        vec![pk_enc.0],
+        med_keys,
+        vec![],
+    )
+    .unwrap();
+
+    let mut legs = vec![];
+    for visibility in [
+        PartyVisibility::FullVisibility,
+        PartyVisibility::NoVisibility,
+        PartyVisibility::OnlySenderSeesReceiver,
+        PartyVisibility::OnlyReceiverSeesSender,
+    ] {
+        for reveal_asset_id in [false, true] {
+            let (leg_enc, _) = leg
+                .encrypt(
+                    &mut rng,
+                    LegEncConfig {
+                        visibility,
+                        reveal_asset_id,
+                    },
+                    enc_key_gen,
+                    enc_gen,
+                )
+                .unwrap();
+
+            assert_eq!(
+                leg_enc.identify_role(&sk_a.0, pk_a.0).unwrap(),
+                Some(Role::Both)
+            );
+            assert_eq!(leg_enc.identify_role(&sk_b.0, pk_b.0).unwrap(), None);
+
+            let (s, r, a, b) = leg_enc.decrypt_as_sender(&sk_a.0, enc_gen).unwrap();
+            assert_eq!(s, pk_a.0);
+            assert_eq!(r, visibility.sender_sees_receiver().then_some(pk_a.0));
+            assert_eq!((a, b), (asset_id, amount));
+
+            let (s, r, a, b) = leg_enc.decrypt_as_receiver(&sk_a.0, enc_gen).unwrap();
+            assert_eq!(s, visibility.receiver_sees_sender().then_some(pk_a.0));
+            assert_eq!(r, pk_a.0);
+            assert_eq!((a, b), (asset_id, amount));
+
+            let (s, r, a, b) = leg_enc
+                .decrypt_given_key(&sk_enc.0, false, 0, enc_gen)
+                .unwrap();
+            assert_eq!((s, r, a, b), (pk_a.0, pk_a.0, asset_id, amount));
+
+            legs.push(leg_enc);
+        }
+    }
+
+    let scanned =
+        LegEncryption::batch_decrypt_legs(&legs, &sk_a.0, pk_a.0, enc_gen, 10, 1 << 17).unwrap();
+    assert_eq!(scanned.len(), legs.len());
+    for (role, a, b) in scanned.values() {
+        assert_eq!(*role, Role::Both);
+        assert!(role.is_sender() && role.is_receiver());
+        assert_eq!((*a, *b), (asset_id, amount));
+    }
+
+    // Values decrypt under either role's ephemeral keys.
+    for role in [Role::Sender, Role::Receiver, Role::Both] {
+        let with_roles = legs.iter().map(|l| (l, role)).collect::<Vec<_>>();
+        let out = LegEncryption::batch_decrypt_values(&with_roles, &sk_a.0, enc_gen, 10, 1 << 17)
+            .unwrap();
+        assert!(out.iter().all(|v| *v == (asset_id, amount)));
+    }
+}
+
+#[test]
+fn leg_verification_same_sender_and_receiver() {
+    let mut rng = rand::thread_rng();
+
+    const NUM_GENS: usize = 1 << 13;
+    const L: usize = 64;
+
+    let label = b"asset-tree-params";
+    let asset_tree_params =
+        SelRerandProofParametersNew::<VestaParameters, PallasParameters, _, _>::new_using_label(
+            label,
+            NUM_GENS as u32,
+            NUM_GENS as u32,
+        )
+        .unwrap();
+
+    let sig_key_gen = hash_to_pallas(label, b"sig-key").into_affine();
+    let enc_key_gen = hash_to_pallas(label, b"enc-key-g").into_affine();
+    let enc_gen = hash_to_pallas(label, b"enc-key-h").into_affine();
+
+    let asset_id = 1;
+    let amount = 100;
+    let nonce = b"test-nonce";
+
+    let (_, pk_e) = keygen_enc(&mut rng, enc_key_gen);
+
+    let asset_comm_params = AssetCommitmentParams::<PallasParameters, VestaParameters>::new(
+        b"asset-comm-params",
+        1,
+        1,
+        &asset_tree_params.even_parameters.bp_gens(),
+    );
+    let keys_enc = vec![keygen_enc(&mut rng, enc_key_gen).1.0];
+    let keys_mediator = vec![keygen_sig(&mut rng, sig_key_gen).1.0];
+    let public_enc_keys = vec![keygen_enc(&mut rng, enc_key_gen).1.0];
+
+    let asset_data = AssetData::new(
+        asset_id,
+        keys_enc.clone(),
+        keys_mediator.clone(),
+        &asset_comm_params,
+    )
+    .unwrap();
+    let asset_tree = CurveTree::<L, 1, VestaParameters, PallasParameters>::from_leaves(
+        &[asset_data.commitment],
+        &asset_tree_params,
+        Some(4),
+    )
+    .unwrap();
+    let root = asset_tree.root_node();
+
+    let leg = Leg::new(
+        pk_e.0,
+        pk_e.0,
+        amount,
+        asset_id,
+        keys_enc.clone(),
+        keys_mediator.clone(),
+        public_enc_keys.clone(),
+    )
+    .unwrap();
+
+    for visibility in [
+        PartyVisibility::FullVisibility,
+        PartyVisibility::NoVisibility,
+        PartyVisibility::OnlySenderSeesReceiver,
+        PartyVisibility::OnlyReceiverSeesSender,
+    ] {
+        let config = LegEncConfig {
+            visibility,
+            reveal_asset_id: false,
+        };
+        let (leg_enc, leg_enc_rand) = leg.encrypt(&mut rng, config, enc_key_gen, enc_gen).unwrap();
+
+        let path = asset_tree.get_path_to_leaf_for_proof(0, 0).unwrap();
+        let proof =
+            LegCreationProof::<L, PallasScalar, VestaScalar, PallasConfig, VestaParameters>::new::<
+                _,
+                PallasParams,
+                VestaParams,
+            >(
+                &mut rng,
+                leg.clone(),
+                leg_enc.clone(),
+                leg_enc_rand,
+                path,
+                asset_data.clone(),
+                &root,
+                nonce,
+                &asset_tree_params,
+                &asset_comm_params,
+                enc_key_gen,
+                enc_gen,
+            )
+            .unwrap();
+
+        proof
+            .verify::<_, PallasParams, VestaParams>(
+                &mut rng,
+                leg_enc.clone(),
+                &root,
+                public_enc_keys.clone(),
+                nonce,
+                &asset_tree_params,
+                &asset_comm_params,
+                enc_key_gen,
+                enc_gen,
+                None,
+            )
+            .unwrap();
+
+        let mut rmc_1 = RandomizedMultChecker::new(ark_vesta::Fr::rand(&mut rng));
+        let mut rmc_0 = RandomizedMultChecker::new(ark_pallas::Fr::rand(&mut rng));
+        proof
+            .verify::<_, PallasParams, VestaParams>(
+                &mut rng,
+                leg_enc,
+                &root,
+                public_enc_keys.clone(),
+                nonce,
+                &asset_tree_params,
+                &asset_comm_params,
+                enc_key_gen,
+                enc_gen,
+                Some((&mut rmc_1, &mut rmc_0)),
+            )
+            .unwrap();
+        verify_rmc(rmc_0, rmc_1).unwrap();
     }
 }
 
