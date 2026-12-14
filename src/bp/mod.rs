@@ -1334,6 +1334,9 @@ mod tests {
         let asset_id: AssetId = 0;
         let balance: Balance = 1000;
 
+        // Built on this thread since their lazy initialization inside the batch's `par_iter` can deadlock.
+        FeeAccountTreeConfig::parameters();
+
         let keys: Vec<_> = (0..3)
             .map(|_| AccountKeys::rand(&mut rng).unwrap())
             .collect();
