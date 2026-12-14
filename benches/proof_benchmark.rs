@@ -148,18 +148,24 @@ fn proof_benchmark(c: &mut Criterion) {
         })
     });
 
-    // Benchmark: Decrypt the escrowed rho/randomness state using the force-transfer secret key.
+    // Benchmark: Recover the registration state from the escrow using the force-transfer secret key.
     let encrypted_state = proof_with_pk_t
         .get_encrypted_state()
         .expect("Failed to get encrypted state")
         .expect("Proof registered with pk_T must have encrypted state")
         .decode()
         .expect("Failed to decode encrypted state");
-    c.bench_function("EncryptedAccountState decrypt", |b| {
+    c.bench_function("EncryptedAccountState recover_registration_state", |b| {
         b.iter(|| {
             encrypted_state
-                .decrypt(black_box(&force_transfer_keys.secret))
-                .expect("Failed to decrypt encrypted state");
+                .recover_registration_state(
+                    black_box(&force_transfer_keys.secret),
+                    &proof_with_pk_t.account,
+                    asset_id,
+                    ctx,
+                    &proof_with_pk_t.account_state_commitment,
+                )
+                .expect("Failed to recover registration state");
         })
     });
 

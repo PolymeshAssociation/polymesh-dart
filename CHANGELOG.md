@@ -55,9 +55,22 @@ Fee account registration proofs created before this change no longer verify. The
 
 ### Trustee recovery of a registered account
 
+The registration state of an account is recovered from the ciphertexts of its escrow alone, so a chain event can carry them without the rest of the proof.
+
+#### `polymesh-dart-bp`
+
+- New `EncryptionForRegistration::decrypt(encrypted_rho, encrypted_randomness, sk_T, enc_gen)` decrypts the escrowed `rho` and `randomness`, solving the discrete logs of all chunks in one batch. It returns `SolvingDiscreteLogFailed(index)` for a chunk with no discrete log in `[0, 2^CHUNK_BITS)`, where `index` runs over the chunks of `rho`, then of `randomness`.
+- New `EncryptionForRegistration::recover_registration_state(encrypted_rho, encrypted_randomness, sk_T, enc_gen, pk_aff, pk_enc, asset_id, id, account_commitment, account_comm_key)` rebuilds the registration state from the decrypted escrow with a zero balance and counter. It returns `RegistrationCommitmentMismatch` when the state doesn't open `account_commitment`.
+- `EncryptedScalar::decrypt` is removed. Use `EncryptionForRegistration::decrypt`.
+- New error `RegistrationCommitmentMismatch`.
+- New `discrete_log::solve_discrete_log_precomputed_batch_large`.
+
 #### `polymesh-dart`
 
-- New `AccountAssetRegistrationProof::recover_initial_state(sk_t, identity)` decrypts the escrowed `rho` and `randomness` with the trustee secret key, rebuilds the registration state and checks it against the registered commitment. It returns `NoTrusteeEscrow` when the proof has no escrow and `EscrowCommitmentMismatch` when the state doesn't open the commitment.
-- `EncryptedAccountState::decrypt` solves the discrete logs of all chunks in one batch and returns `EscrowChunkNotInRange(index)` for a chunk with no discrete log in `[0, 2^ACCOUNT_CHUNK_BITS)`.
-- `EncryptedScalar::decrypt` is removed. Use `EncryptedAccountState::decrypt`.
+- New `EncryptedAccountState::recover_registration_state(sk_t, account, asset_id, identity, account_commitment)` returns the registration state of `account` from the escrow. It returns `EscrowChunkNotInRange(index)` for a chunk with no discrete log in `[0, 2^ACCOUNT_CHUNK_BITS)` and `EscrowCommitmentMismatch` when the state doesn't open `account_commitment`.
+- New `AccountAssetRegistrationProof::recover_registration_state(sk_t, identity)` returns the registration state from the proof's escrow. It returns `NoTrusteeEscrow` when the proof has no escrow.
+- New `EncryptedAccountStateBytes`, the SCALE-encodable form of `EncryptedAccountState`. `AccountAssetRegistrationProof::get_encrypted_state` returns it.
+- `AccountAssetRegistrationProof::verify` returns `Result<Option<EncryptedAccountState>, Error>` instead of `Result<(), Error>`. The value is the proof's escrow, present when the asset has a force-transfer key in `asset_lookup`.
+- `BatchedAccountAssetRegistrationProof::verify` and `batched_verify` return `Result<Vec<Option<EncryptedAccountState>>, Error>` instead of `Result<(), Error>`, with one escrow per proof in proof order.
+- `EncryptedAccountState::decrypt` and `EncryptedScalar::decrypt` are removed. Use `EncryptedAccountState::recover_registration_state`.
 - New errors `NoTrusteeEscrow`, `EscrowChunkNotInRange` and `EscrowCommitmentMismatch`.

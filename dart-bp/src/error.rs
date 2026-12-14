@@ -91,6 +91,10 @@ pub enum Error {
     #[error("Couldn't solve discrete log for chunk index {0}")]
     SolvingDiscreteLogFailed(usize),
 
+    /// The registration state recovered from an escrow doesn't open the account commitment
+    #[error("The recovered registration state doesn't open the account commitment")]
+    RegistrationCommitmentMismatch,
+
     /// Insufficient commitment key length
     #[error("Commitment key length is {0} but expected at least {1}")]
     InsufficientCommitmentKeyLength(usize, usize),
