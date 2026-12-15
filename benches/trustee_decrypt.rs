@@ -14,7 +14,7 @@ fn decrypt_per_chunk(
     sk_t: &EncryptionSecretKey,
 ) -> (PallasScalar, PallasScalar) {
     let enc_gen = dart_gens().force_transfer_enc_gen().into_group();
-    let max = 1_u64 << ACCOUNT_CHUNK_BITS;
+    let max = (1_u64 << ACCOUNT_CHUNK_BITS) - 1;
     let powers = powers_of_base::<PallasScalar, ACCOUNT_CHUNK_BITS, ACCOUNT_NUM_CHUNKS>();
     let scalar = |enc: &EncryptedScalar| {
         let mut reconstructed = PallasScalar::zero();
@@ -51,22 +51,33 @@ fn trustee_decrypt_benchmark(c: &mut Criterion) {
         .decode()
         .expect("Failed to decode escrowed state");
 
-    // Sanity: both paths open the same escrow.
-    assert_eq!(
-        decrypt_per_chunk(&escrow, &trustee.secret),
-        escrow
-            .decrypt(&trustee.secret)
-            .expect("Failed to decrypt escrow")
-    );
-
     // Both paths share dock's process-wide baby-steps table cache, which keeps the largest table built
     // for a base. `cold` clears it before each call. `warm` clears it once before the path's runs.
     let per_chunk = || decrypt_per_chunk(&escrow, &trustee.secret);
     let batched = || {
         escrow
-            .decrypt(&trustee.secret)
-            .expect("Failed to decrypt escrow")
+            .recover_registration_state(
+                &trustee.secret,
+                &proof.account,
+                proof.asset_id,
+                ctx,
+                &proof.account_state_commitment,
+            )
+            .expect("Failed to recover the registration state")
     };
+
+    // Sanity: both paths open the same escrow.
+    let recovered = batched().current_state;
+    assert_eq!(
+        decrypt_per_chunk(&escrow, &trustee.secret),
+        (
+            recovered.rho.decode().expect("Failed to decode rho"),
+            recovered
+                .randomness
+                .decode()
+                .expect("Failed to decode randomness")
+        )
+    );
     let mut group = c.benchmark_group("trustee_decrypt");
     group.sample_size(10);
     group.bench_function("per_chunk/cold", |b| {

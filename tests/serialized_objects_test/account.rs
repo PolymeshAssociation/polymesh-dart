@@ -415,14 +415,8 @@ fn verify_v1_account_asset_registration_proof_with_pk_t() {
         .verify(IDENTITY, tree_params, &mut rng, &asset_lookup)
         .unwrap();
 
-    let encrypted_state = proof
-        .get_encrypted_state()
-        .unwrap()
-        .expect("proof registered with pk_T must have encrypted state")
-        .decode()
-        .unwrap();
-    encrypted_state
-        .decrypt(&force_transfer_keys.secret)
+    proof
+        .recover_registration_state(&force_transfer_keys.secret, IDENTITY)
         .unwrap();
 }
 
@@ -434,12 +428,15 @@ fn verify_v1_batched_account_asset_registration_proof() {
     let proof: BatchedAccountAssetRegistrationProof = load_scale_v1(&filename);
     assert_eq!(proof.proofs.len(), ASSET_BATCH_SIZE);
     let asset_lookup = AssetPkTLookup::default();
-    proof
+    let escrows = proof
         .verify(IDENTITY, tree_params, &mut rng, &asset_lookup)
         .unwrap();
-    proof
+    let batched_escrows = proof
         .batched_verify(IDENTITY, tree_params, &mut rng, &asset_lookup)
         .unwrap();
+    assert!(escrows.iter().chain(&batched_escrows).all(Option::is_none));
+    assert_eq!(escrows.len(), ASSET_BATCH_SIZE);
+    assert_eq!(batched_escrows.len(), ASSET_BATCH_SIZE);
 }
 
 #[test]
@@ -454,21 +451,44 @@ fn verify_v1_batched_account_asset_registration_proof_with_pk_t() {
     for (reg_proof, ft_keys) in proof.proofs.iter().zip(force_transfer_keys.iter()) {
         asset_lookup.add(reg_proof.asset_id, ft_keys.public);
     }
-    proof
+    let escrows = proof
         .verify(IDENTITY, tree_params, &mut rng, &asset_lookup)
         .unwrap();
-    proof
+    let batched_escrows = proof
         .batched_verify(IDENTITY, tree_params, &mut rng, &asset_lookup)
         .unwrap();
+    assert_eq!(escrows.len(), ASSET_BATCH_SIZE);
+    assert_eq!(batched_escrows.len(), ASSET_BATCH_SIZE);
 
-    for (reg_proof, ft_keys) in proof.proofs.iter().zip(force_transfer_keys.iter()) {
-        let encrypted_state = reg_proof
-            .get_encrypted_state()
-            .unwrap()
-            .expect("proof registered with pk_T must have encrypted state")
-            .decode()
-            .unwrap();
-        encrypted_state.decrypt(&ft_keys.secret).unwrap();
+    for (((reg_proof, ft_keys), escrow), batched_escrow) in proof
+        .proofs
+        .iter()
+        .zip(force_transfer_keys.iter())
+        .zip(escrows)
+        .zip(batched_escrows)
+    {
+        let recover = |escrow: Option<EncryptedAccountState>| {
+            escrow
+                .expect("verify returns the escrow of an asset with pk_T")
+                .recover_registration_state(
+                    &ft_keys.secret,
+                    &reg_proof.account,
+                    reg_proof.asset_id,
+                    IDENTITY,
+                    &reg_proof.account_state_commitment,
+                )
+                .unwrap()
+                .current_state
+        };
+        let recovered = recover(escrow);
+        assert_eq!(recovered, recover(batched_escrow));
+        assert_eq!(
+            recovered,
+            reg_proof
+                .recover_registration_state(&ft_keys.secret, IDENTITY)
+                .unwrap()
+                .current_state
+        );
     }
 }
 

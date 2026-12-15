@@ -1,7 +1,4 @@
-use ark_pallas::Projective;
 use dock_crypto_utils::elgamal::Ciphertext;
-use dock_crypto_utils::solve_discrete_log::solve_discrete_log_bsgs_precomputed_batch_large;
-use polymesh_dart_bp::account_registration::powers_of_base;
 #[cfg(feature = "parallel")]
 use rayon::prelude::*;
 #[cfg(feature = "serde")]
@@ -11,7 +8,6 @@ use codec::{Decode, DecodeWithMemTracking, Encode, MaxEncodedLen};
 use scale_info::TypeInfo;
 
 use ark_ec::CurveConfig;
-use ark_ff::Zero;
 use ark_serialize::{CanonicalDeserialize, CanonicalSerialize};
 use ark_std::UniformRand;
 use ark_std::vec::Vec;
@@ -493,14 +489,15 @@ impl<T: DartLimits> BatchedAccountAssetRegistrationProof<T> {
         Ok((Self { proofs }, states))
     }
 
-    /// Verify the batched account asset registration proof.
+    /// Verify the batched account asset registration proof. Returns the escrow of each proof, in
+    /// order, as `AccountAssetRegistrationProof::verify` does.
     pub fn verify<R: RngCore + CryptoRng>(
         &self,
         identity: &[u8],
         tree_params: &CurveTreeParameters<AccountTreeConfig>,
         rng: &mut R,
         asset_lookup: &AssetPkTLookup,
-    ) -> Result<(), Error> {
+    ) -> Result<Vec<Option<EncryptedAccountState>>, Error> {
         let proof_rngs = reseed_rngs(rng, self.proofs.len());
 
         #[cfg(feature = "parallel")]
@@ -515,20 +512,21 @@ impl<T: DartLimits> BatchedAccountAssetRegistrationProof<T> {
             .collect()
     }
 
-    /// Verify the batched account asset registration proof.
+    /// Verify the batched account asset registration proof, batching the R1CS proofs. Returns the
+    /// escrow of each proof, in order, as `AccountAssetRegistrationProof::verify` does.
     pub fn batched_verify<R: RngCore + CryptoRng>(
         &self,
         identity: &[u8],
         tree_params: &CurveTreeParameters<AccountTreeConfig>,
         rng: &mut R,
         asset_lookup: &AssetPkTLookup,
-    ) -> Result<(), Error> {
+    ) -> Result<Vec<Option<EncryptedAccountState>>, Error> {
         if self.proofs.len() < 2 {
             return self.verify(identity, tree_params, rng, asset_lookup);
         }
 
         #[cfg(feature = "parallel")]
-        let tuples = self
+        let verified = self
             .proofs
             .par_iter()
             .zip(reseed_rngs(rng, self.proofs.len()))
@@ -541,7 +539,7 @@ impl<T: DartLimits> BatchedAccountAssetRegistrationProof<T> {
             .collect::<Result<Vec<_>, Error>>()?;
 
         #[cfg(not(feature = "parallel"))]
-        let tuples = {
+        let verified = {
             let guard = RandomizedMultCheckerGuard::new(PallasScalar::rand(rng));
             guard.with_err(Error::RMCVerifyError, |rmc| {
                 self.proofs
@@ -553,6 +551,7 @@ impl<T: DartLimits> BatchedAccountAssetRegistrationProof<T> {
             })?
         };
 
+        let (tuples, escrows): (Vec<_>, Vec<_>) = verified.into_iter().unzip();
         bulletproofs::r1cs::batch_verify_with_rng(
             tuples,
             tree_params.even_parameters.pc_gens(),
@@ -560,7 +559,7 @@ impl<T: DartLimits> BatchedAccountAssetRegistrationProof<T> {
             rng,
         )?;
 
-        Ok(())
+        Ok(escrows)
     }
 
     /// Get the number of proofs in the batch.
@@ -576,6 +575,11 @@ pub(crate) type BPRegTxnProof =
     account_registration::RegTxnProof<PallasA, ACCOUNT_CHUNK_BITS, ACCOUNT_NUM_CHUNKS>;
 pub(crate) type BPEncryptedScalar =
     account_registration::EncryptedScalar<PallasA, ACCOUNT_CHUNK_BITS, ACCOUNT_NUM_CHUNKS>;
+pub(crate) type BPEncryptionForRegistration = account_registration::EncryptionForRegistration<
+    PallasA,
+    ACCOUNT_CHUNK_BITS,
+    ACCOUNT_NUM_CHUNKS,
+>;
 
 /// Account asset registration proof.  Report section 5.1.3 "Account Registration".
 #[derive(Clone, Encode, Decode, DecodeWithMemTracking, Debug, TypeInfo, PartialEq, Eq)]
@@ -630,14 +634,15 @@ impl<T: DartLimits> AccountAssetRegistrationProof<T> {
 
     /// Verifies the account asset registration proof against the provided public key, asset ID, and account state commitment.
     ///
-    /// `pk_t` must match the key (if any) passed to `new` when the proof was generated.
+    /// `pk_t` must match the key (if any) passed to `new` when the proof was generated. Returns the
+    /// escrowed `rho` and `randomness` when the asset has a force-transfer key in `asset_lookup`.
     pub fn verify<R: RngCore + CryptoRng>(
         &self,
         identity: &[u8],
         tree_params: &CurveTreeParameters<AccountTreeConfig>,
         rng: &mut R,
         asset_lookup: &AssetPkTLookup,
-    ) -> Result<(), Error> {
+    ) -> Result<Option<EncryptedAccountState>, Error> {
         let pk_t = asset_lookup.get(self.asset_id).cloned();
         let proof = self.inner.decode()?;
         let params = poseidon_params();
@@ -666,10 +671,11 @@ impl<T: DartLimits> AccountAssetRegistrationProof<T> {
                 Ok(())
             },
         )?;
-        Ok(())
+        Ok(proof.partial.encryption_for_T.map(Into::into))
     }
 
-    /// Verify this registration proof inside a batch of proofs.
+    /// Verify this registration proof inside a batch of proofs. Returns the R1CS verification tuple
+    /// and the escrowed `rho` and `randomness`, as `verify` does.
     pub(crate) fn batched_verify<R: RngCore + CryptoRng>(
         &self,
         identity: &[u8],
@@ -677,7 +683,7 @@ impl<T: DartLimits> AccountAssetRegistrationProof<T> {
         rng: &mut R,
         asset_lookup: &AssetPkTLookup,
         rmc: &mut RandomizedMultChecker<PallasA>,
-    ) -> Result<VerificationTuple<PallasA>, Error> {
+    ) -> Result<(VerificationTuple<PallasA>, Option<EncryptedAccountState>), Error> {
         let pk_t = asset_lookup.get(self.asset_id).cloned();
         let proof = self.inner.decode()?;
         let params = poseidon_params();
@@ -701,7 +707,7 @@ impl<T: DartLimits> AccountAssetRegistrationProof<T> {
             Some(rmc),
         )?;
 
-        Ok(tuples)
+        Ok((tuples, proof.partial.encryption_for_T.map(Into::into)))
     }
 
     /// Whether this proof escrows `rho`/`randomness` to the asset issuer's force-transfer key.
@@ -710,51 +716,32 @@ impl<T: DartLimits> AccountAssetRegistrationProof<T> {
     }
 
     /// Returns the encrypted `rho`/`randomness` state, wrapped for opaque SCALE storage, if present.
-    pub fn get_encrypted_state(
-        &self,
-    ) -> Result<Option<WrappedCanonical<EncryptedAccountState>>, Error> {
-        let proof = self.inner.decode()?;
-        let Some(enc) = proof.partial.encryption_for_T else {
-            return Ok(None);
-        };
-        let state = EncryptedAccountState {
-            rho: enc.encrypted_rho.into(),
-            randomness: enc.encrypted_randomness.into(),
-        };
-        Ok(Some(WrappedCanonical::wrap(&state)?))
+    pub fn get_encrypted_state(&self) -> Result<Option<EncryptedAccountStateBytes>, Error> {
+        self.inner
+            .decode()?
+            .partial
+            .encryption_for_T
+            .map(|enc| WrappedCanonical::wrap(&enc.into()))
+            .transpose()
     }
 
-    /// Decrypts the encrypted `rho` and `randomness` with `sk_t` and returns the registration state.
-    pub fn recover_initial_state(
+    /// Decrypts the escrowed `rho` and `randomness` with `sk_t` and returns the registration state
+    /// of the account registered by `identity`.
+    pub fn recover_registration_state(
         &self,
         sk_t: &EncryptionSecretKey,
         identity: &[u8],
     ) -> Result<AccountAssetState, Error> {
-        let escrow = self
-            .get_encrypted_state()?
+        self.get_encrypted_state()?
             .ok_or(Error::NoTrusteeEscrow)?
-            .decode()?;
-        let (rho, randomness) = escrow.decrypt(sk_t)?;
-        let state = BPAccountState {
-            pk_aff: self.account.acct.get_affine()?,
-            pk_enc: self.account.enc.get_affine()?,
-            id: hash_identity::<PallasScalar>(identity),
-            balance: 0,
-            counter: 0,
-            asset_id: self.asset_id,
-            rho,
-            current_rho: rho * rho,
-            randomness,
-            current_randomness: randomness * randomness,
-        };
-        let recovered = AccountAssetState {
-            current_state: state.try_into()?,
-            pending_state: None,
-        };
-        if recovered.current_commitment()? != self.account_state_commitment {
-            return Err(Error::EscrowCommitmentMismatch);
-        }
-        Ok(recovered)
+            .decode()?
+            .recover_registration_state(
+                sk_t,
+                &self.account,
+                self.asset_id,
+                identity,
+                &self.account_state_commitment,
+            )
     }
 }
 
@@ -780,29 +767,51 @@ pub struct EncryptedAccountState {
     pub randomness: EncryptedScalar,
 }
 
+impl From<BPEncryptionForRegistration> for EncryptedAccountState {
+    fn from(enc: BPEncryptionForRegistration) -> Self {
+        Self {
+            rho: enc.encrypted_rho.into(),
+            randomness: enc.encrypted_randomness.into(),
+        }
+    }
+}
+
+/// The SCALE encoding of an `EncryptedAccountState`.
+pub type EncryptedAccountStateBytes = WrappedCanonical<EncryptedAccountState>;
+
 impl EncryptedAccountState {
-    /// Decrypts the escrowed `(rho, randomness)` with the trustee secret key `sk_t`.
-    pub fn decrypt(
+    /// The registration state of `account` for `asset_id`, registered by `identity`, with `rho`
+    /// and `randomness` decrypted from this escrow with `sk_t`.
+    pub fn recover_registration_state(
         &self,
         sk_t: &EncryptionSecretKey,
-    ) -> Result<(PallasScalar, PallasScalar), Error> {
-        let enc_gen = dart_gens().force_transfer_enc_gen().into_group();
-        let targets: Vec<Projective> = self
-            .rho
-            .ciphertexts
-            .iter()
-            .chain(self.randomness.ciphertexts.iter())
-            .map(|c| c.decrypt(&sk_t.0.0).into_group())
-            .collect();
-        let max = (1_u64 << ACCOUNT_CHUNK_BITS) - 1;
-        let chunks = solve_discrete_log_bsgs_precomputed_batch_large(max, 0, enc_gen, &targets);
-        let powers = powers_of_base::<PallasScalar, ACCOUNT_CHUNK_BITS, ACCOUNT_NUM_CHUNKS>();
-        let scalar = |offset: usize| -> Result<PallasScalar, Error> {
-            (0..ACCOUNT_NUM_CHUNKS).try_fold(PallasScalar::zero(), |acc, i| {
-                let chunk = chunks[offset + i].ok_or(Error::EscrowChunkNotInRange(offset + i))?;
-                Ok(acc + PallasScalar::from(chunk) * powers[i])
-            })
-        };
-        Ok((scalar(0)?, scalar(ACCOUNT_NUM_CHUNKS)?))
+        account: &AccountPublicKeys,
+        asset_id: AssetId,
+        identity: &[u8],
+        account_commitment: &AccountStateCommitment,
+    ) -> Result<AccountAssetState, Error> {
+        let state = BPEncryptionForRegistration::recover_registration_state(
+            &self.rho.ciphertexts,
+            &self.randomness.ciphertexts,
+            &sk_t.0.0,
+            dart_gens().force_transfer_enc_gen(),
+            account.acct.get_affine()?,
+            account.enc.get_affine()?,
+            asset_id,
+            hash_identity::<PallasScalar>(identity),
+            &account_commitment.as_commitment()?,
+            dart_gens().account_comm_key(),
+        )
+        .map_err(|e| match e {
+            polymesh_dart_bp::Error::SolvingDiscreteLogFailed(i) => Error::EscrowChunkNotInRange(i),
+            polymesh_dart_bp::Error::RegistrationCommitmentMismatch => {
+                Error::EscrowCommitmentMismatch
+            }
+            e => e.into(),
+        })?;
+        Ok(AccountAssetState {
+            current_state: state.try_into()?,
+            pending_state: None,
+        })
     }
 }

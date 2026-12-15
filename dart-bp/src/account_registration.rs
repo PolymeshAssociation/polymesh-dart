@@ -2,7 +2,7 @@ use crate::account::state::AccountStateCommitment;
 use crate::account::{AccountCommitmentKeyTrait, AccountState};
 use crate::add_to_transcript;
 use crate::auth_proofs::{AuthProofOnlySks, AuthProofOnlySksProtocol, DeviceTxnType};
-use crate::discrete_log::solve_discrete_log_precomputed;
+use crate::discrete_log::solve_discrete_log_precomputed_batch_large;
 use crate::dst;
 use crate::error::*;
 use crate::poseidon_impls::poseidon_2::Poseidon_hash_2_simple;
@@ -1648,28 +1648,74 @@ impl<G: AffineRepr, const CHUNK_BITS: usize, const NUM_CHUNKS: usize>
 }
 
 impl<G: AffineRepr, const CHUNK_BITS: usize, const NUM_CHUNKS: usize>
-    EncryptedScalar<G, CHUNK_BITS, NUM_CHUNKS>
+    EncryptionForRegistration<G, CHUNK_BITS, NUM_CHUNKS>
 {
-    pub fn decrypt(&self, sk_T: &G::ScalarField, enc_gen: G::Group) -> Result<G::ScalarField> {
-        let max = 1_u64 << CHUNK_BITS;
-        let chunks = self
-            .ciphertexts
+    /// Decrypts the escrowed `(rho, randomness)` with the trustee secret key `sk_T`. Each chunk is
+    /// a discrete log to `enc_gen` in `[0, 2^CHUNK_BITS)`. A chunk with none fails with
+    /// `SolvingDiscreteLogFailed(i)`, where `i` runs over the chunks of `rho`, then of `randomness`.
+    pub fn decrypt(
+        encrypted_rho: &[Ciphertext<G>; NUM_CHUNKS],
+        encrypted_randomness: &[Ciphertext<G>; NUM_CHUNKS],
+        sk_T: &G::ScalarField,
+        enc_gen: G,
+    ) -> Result<(G::ScalarField, G::ScalarField)> {
+        let targets = encrypted_rho
             .iter()
-            .enumerate()
-            .map(|(i, c)| {
-                let e = c.decrypt(sk_T).into_group();
-                // TODO: This can be optimized as discrete log with same base is being computed
-                solve_discrete_log_precomputed(max, enc_gen, e)
-                    .map(|d| G::ScalarField::from(d))
-                    .ok_or_else(|| Error::SolvingDiscreteLogFailed(i))
-            })
+            .chain(encrypted_randomness.iter())
+            .map(|c| c.decrypt(sk_T).into_group())
             .collect::<Vec<_>>();
+        let max = (1_u64 << CHUNK_BITS) - 1;
+        let chunks =
+            solve_discrete_log_precomputed_batch_large(max, enc_gen.into_group(), &targets);
         let powers = powers_of_base::<G::ScalarField, CHUNK_BITS, NUM_CHUNKS>();
-        let mut reconstructed = G::ScalarField::zero();
-        for (i, c) in chunks.into_iter().enumerate() {
-            reconstructed += c? * powers[i];
+        let combine = |chunks: &[Option<u64>], offset: usize| -> Result<G::ScalarField> {
+            chunks.iter().zip(powers.iter()).enumerate().try_fold(
+                G::ScalarField::zero(),
+                |acc, (i, (chunk, power))| {
+                    let chunk = chunk.ok_or(Error::SolvingDiscreteLogFailed(offset + i))?;
+                    Ok(acc + G::ScalarField::from(chunk) * power)
+                },
+            )
+        };
+        let (rho_chunks, randomness_chunks) = chunks.split_at(NUM_CHUNKS);
+        Ok((
+            combine(rho_chunks, 0)?,
+            combine(randomness_chunks, NUM_CHUNKS)?,
+        ))
+    }
+
+    /// The registration state of the account `(pk_aff, pk_enc)` for `asset_id` and identity `id`,
+    /// with `rho` and `randomness` decrypted from its escrow and a zero balance and counter. Fails
+    /// with `RegistrationCommitmentMismatch` when the state doesn't open `account_commitment`.
+    pub fn recover_registration_state(
+        encrypted_rho: &[Ciphertext<G>; NUM_CHUNKS],
+        encrypted_randomness: &[Ciphertext<G>; NUM_CHUNKS],
+        sk_T: &G::ScalarField,
+        enc_gen: G,
+        pk_aff: G,
+        pk_enc: G,
+        asset_id: AssetId,
+        id: G::ScalarField,
+        account_commitment: &AccountStateCommitment<G>,
+        account_comm_key: impl AccountCommitmentKeyTrait<G>,
+    ) -> Result<AccountState<G>> {
+        let (rho, randomness) = Self::decrypt(encrypted_rho, encrypted_randomness, sk_T, enc_gen)?;
+        let state = AccountState {
+            pk_aff,
+            pk_enc,
+            id,
+            balance: 0,
+            counter: 0,
+            asset_id,
+            rho,
+            current_rho: rho.square(),
+            randomness,
+            current_randomness: randomness.square(),
+        };
+        if state.commit(account_comm_key)? != *account_commitment {
+            return Err(Error::RegistrationCommitmentMismatch);
         }
-        Ok(reconstructed)
+        Ok(state)
     }
 }
 
@@ -2582,9 +2628,9 @@ pub mod tests {
 
     #[test]
     fn registration_with_pk_T() {
-        // Registration that also escrows the account secret (rho/randomness, chunked) encrypted to regulator key pk_T; checks the
-        // ciphertext decrypts back to randomness, then that verification rejects a wrong pk_T, swapped chunk ciphertexts, and a
-        // chunk copied from the rho ciphertext into the randomness ciphertext.
+        // Registration that also escrows the account secret (rho/randomness, chunked) encrypted to regulator key pk_T; checks
+        // that verification rejects a wrong pk_T, swapped chunk ciphertexts, and a chunk copied from the rho ciphertext into the
+        // randomness ciphertext.
         let mut rng = rand::thread_rng();
 
         // Setup begins
@@ -2612,16 +2658,12 @@ pub mod tests {
         let enc_key_gen = account_comm_key.sk_enc_gen();
 
         let enc_gen = PallasA::rand(&mut rng);
-        let (sk_T, pk_T) = keygen_enc(&mut rng, enc_key_gen);
+        let (_, pk_T) = keygen_enc(&mut rng, enc_key_gen);
         let (sk_enc, pk_enc) = keygen_enc(&mut rng, enc_key_gen);
 
         let clock = Instant::now();
-        let (mut account, rho_randomness, nullifier_gen_counter, poseidon_params) =
+        let (account, rho_randomness, nullifier_gen_counter, poseidon_params) =
             new_account(&mut rng, asset_id, pk, pk_enc, id.clone());
-        // Make randomness small to run test faster
-        account.randomness = Fr::from(u16::rand(&mut rng) as u64 + u8::rand(&mut rng) as u64);
-        // current_randomness = randomness^2 (same relation as current_rho = rho^2)
-        account.current_randomness = account.randomness.square();
         let account_comm = account.commit(account_comm_key.clone()).unwrap();
 
         let nonce = b"test-nonce-0";
@@ -2713,25 +2755,9 @@ pub mod tests {
             verifier_time_regular, verifier_time_rmc
         );
 
-        let reg_proof_for_neg = reg_proof.clone();
-
-        // This will take a long time to decrypt
-        let clock = Instant::now();
-        assert_eq!(
-            account.randomness,
-            reg_proof
-                .partial
-                .encryption_for_T
-                .unwrap()
-                .encrypted_randomness
-                .decrypt(&sk_T.0, enc_gen.into_group())
-                .unwrap()
-        );
-        println!("decryption time = {:?}", clock.elapsed());
-
         let (_, pk_t_wrong) = keygen_enc(&mut rng, enc_key_gen);
         assert!(
-            reg_proof_for_neg
+            reg_proof
                 .verify(
                     &mut rng,
                     id,
@@ -2751,7 +2777,7 @@ pub mod tests {
                 .is_err()
         );
 
-        let mut wrong_chunks_proof = reg_proof_for_neg.clone();
+        let mut wrong_chunks_proof = reg_proof.clone();
         {
             let enc = wrong_chunks_proof
                 .partial
@@ -2781,7 +2807,7 @@ pub mod tests {
                 .is_err()
         );
 
-        let mut mismatched_combined_proof = reg_proof_for_neg.clone();
+        let mut mismatched_combined_proof = reg_proof.clone();
         {
             let enc = mismatched_combined_proof
                 .partial
@@ -2809,6 +2835,126 @@ pub mod tests {
                     None,
                 )
                 .is_err()
+        );
+    }
+
+    #[test]
+    fn registration_state_recovery() {
+        // Registration that escrows rho/randomness to pk_T, in chunks small enough to decrypt quickly; checks that the
+        // registration state recovered from the escrow ciphertexts equals the prover's state, then that recovery rejects
+        // another trustee key and another identity, and that decryption rejects a chunk out of range with its index.
+        let mut rng = rand::thread_rng();
+
+        const NUM_GENS: usize = 1 << 12;
+        const CHUNK_BITS: usize = 32;
+        const NUM_CHUNKS: usize = 8;
+        type Encryption = EncryptionForRegistration<PallasA, CHUNK_BITS, NUM_CHUNKS>;
+
+        let account_tree_params =
+            SelRerandProofParameters::<PallasParameters, VestaParameters>::new(
+                NUM_GENS as u32,
+                NUM_GENS as u32,
+            )
+            .unwrap();
+        let account_comm_key = setup_comm_key(b"testing");
+        let enc_key_gen = account_comm_key.sk_enc_gen();
+        let (sk, pk) = keygen_sig(&mut rng, account_comm_key.sk_gen());
+        let (sk_enc, pk_enc) = keygen_enc(&mut rng, enc_key_gen);
+        let (sk_T, pk_T) = keygen_enc(&mut rng, enc_key_gen);
+        let enc_gen = PallasA::rand(&mut rng);
+        let id = Fr::rand(&mut rng);
+        let asset_id = 1;
+        let (account, rho_randomness, nullifier_gen_counter, poseidon_params) =
+            new_account(&mut rng, asset_id, pk, pk_enc, id);
+        let account_comm = account.commit(account_comm_key.clone()).unwrap();
+        let nonce = b"test-nonce-0";
+        let T = Some((pk_T.0, enc_key_gen, enc_gen));
+
+        let reg_proof = RegTxnProof::<_, CHUNK_BITS, NUM_CHUNKS>::new(
+            &mut rng,
+            sk.0,
+            sk_enc.0,
+            &account,
+            account_comm,
+            rho_randomness,
+            nullifier_gen_counter,
+            nonce,
+            account_comm_key.clone(),
+            account_tree_params.even_parameters.pc_gens(),
+            account_tree_params.even_parameters.bp_gens(),
+            poseidon_params,
+            T,
+        )
+        .unwrap();
+        reg_proof
+            .verify(
+                &mut rng,
+                id,
+                pk.0,
+                pk_enc.0,
+                asset_id,
+                &account_comm,
+                nullifier_gen_counter,
+                nonce,
+                account_comm_key.clone(),
+                account_tree_params.even_parameters.pc_gens(),
+                account_tree_params.even_parameters.bp_gens(),
+                poseidon_params,
+                T,
+                None,
+            )
+            .unwrap();
+
+        let encryption = reg_proof.partial.encryption_for_T.unwrap();
+        let encrypted_rho = &encryption.encrypted_rho.ciphertexts;
+        let encrypted_randomness = &encryption.encrypted_randomness.ciphertexts;
+        let recover = |sk_T: &Fr, id: Fr| {
+            Encryption::recover_registration_state(
+                encrypted_rho,
+                encrypted_randomness,
+                sk_T,
+                enc_gen,
+                pk.0,
+                pk_enc.0,
+                asset_id,
+                id,
+                &account_comm,
+                account_comm_key.clone(),
+            )
+        };
+
+        let recovered = recover(&sk_T.0, id).unwrap();
+        assert_eq!(recovered, account);
+        assert_eq!(
+            recovered.commit(account_comm_key.clone()).unwrap(),
+            account_comm
+        );
+
+        let err = recover(&Fr::rand(&mut rng), id).unwrap_err();
+        assert!(
+            matches!(err, Error::SolvingDiscreteLogFailed(_)),
+            "got {err:?}"
+        );
+
+        let err = recover(&sk_T.0, Fr::rand(&mut rng)).unwrap_err();
+        assert!(
+            matches!(err, Error::RegistrationCommitmentMismatch),
+            "got {err:?}"
+        );
+
+        // Replace rho chunk 3 with an encryption of 2^CHUNK_BITS, out of range.
+        let mut out_of_range_rho = encrypted_rho.clone();
+        out_of_range_rho[3] = Ciphertext::new_given_randomness(
+            &(enc_gen * Fr::from(1_u64 << CHUNK_BITS)).into_affine(),
+            &Fr::rand(&mut rng),
+            &pk_T.0,
+            &enc_key_gen,
+        );
+        let err = Encryption::decrypt(&out_of_range_rho, encrypted_randomness, &sk_T.0, enc_gen)
+            .unwrap_err();
+        assert!(
+            matches!(err, Error::SolvingDiscreteLogFailed(3)),
+            "got {err:?}"
         );
     }
 

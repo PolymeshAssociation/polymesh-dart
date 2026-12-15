@@ -1,7 +1,8 @@
 use ark_ec::CurveGroup;
 use ark_std::vec::Vec;
 use dock_crypto_utils::solve_discrete_log::{
-    solve_discrete_log_bsgs_precomputed_batch, solve_discrete_log_bsgs_precomputed_with_table_size,
+    solve_discrete_log_bsgs_precomputed_batch, solve_discrete_log_bsgs_precomputed_batch_large,
+    solve_discrete_log_bsgs_precomputed_with_table_size,
 };
 
 #[cfg(feature = "large_baby_steps")]
@@ -27,6 +28,15 @@ pub fn solve_discrete_log_precomputed_batch<G: CurveGroup + Send + Sync + 'stati
     solve_discrete_log_bsgs_precomputed_batch(max, 0, base, targets)
 }
 
+/// Same as `solve_discrete_log_precomputed_batch`, tuned for `max` above `2^32`.
+pub fn solve_discrete_log_precomputed_batch_large<G: CurveGroup + Send + Sync + 'static>(
+    max: u64,
+    base: G,
+    targets: &[G],
+) -> Vec<Option<u64>> {
+    solve_discrete_log_bsgs_precomputed_batch_large(max, 0, base, targets)
+}
+
 #[cfg(all(test, feature = "host_proofs"))]
 mod tests {
     use super::*;
@@ -50,6 +60,10 @@ mod tests {
         }
         let solved = solve_discrete_log_precomputed_batch(max, base, &targets);
         assert_eq!(solved, values.iter().map(|v| Some(*v)).collect::<Vec<_>>());
+        assert_eq!(
+            solve_discrete_log_precomputed_batch_large(max, base, &targets),
+            solved
+        );
         assert!(solve_discrete_log_precomputed_batch(max, base, &[]).is_empty());
         let out_of_range = base * ark_pallas::Fr::from(max + 1);
         assert_eq!(

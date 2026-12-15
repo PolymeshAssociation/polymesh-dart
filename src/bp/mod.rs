@@ -1334,6 +1334,9 @@ mod tests {
         let asset_id: AssetId = 0;
         let balance: Balance = 1000;
 
+        // Built on this thread since their lazy initialization inside the batch's `par_iter` can deadlock.
+        FeeAccountTreeConfig::parameters();
+
         let keys: Vec<_> = (0..3)
             .map(|_| AccountKeys::rand(&mut rng).unwrap())
             .collect();
@@ -1744,9 +1747,10 @@ mod tests {
         let mut asset_lookup = AssetPkTLookup::default();
         asset_lookup.add(asset_id, force_transfer_keys.public);
 
-        proof
+        let escrow = proof
             .verify(ctx, tree_params, &mut rng, &asset_lookup)
-            .unwrap();
+            .unwrap()
+            .expect("verify returns the escrow of an asset with pk_T");
 
         // Verifying with no pk_T, or a different pk_T, must fail.
         assert!(
@@ -1762,22 +1766,18 @@ mod tests {
                 .is_err()
         );
 
-        // The escrowed rho/randomness must decrypt back to the account's actual values.
+        // The escrow returned by verify must recover the account's actual registration state.
         assert!(proof.has_encrypted_state().unwrap());
-        let encrypted_state = proof
-            .get_encrypted_state()
-            .unwrap()
-            .expect("proof registered with pk_T must have encrypted state")
-            .decode()
+        let recovered = escrow
+            .recover_registration_state(
+                &force_transfer_keys.secret,
+                &proof.account,
+                asset_id,
+                ctx,
+                &proof.account_state_commitment,
+            )
             .unwrap();
-        let (rho, randomness) = encrypted_state
-            .decrypt(&force_transfer_keys.secret)
-            .unwrap();
-        assert_eq!(rho, account_state.current_state.rho.decode().unwrap());
-        assert_eq!(
-            randomness,
-            account_state.current_state.randomness.decode().unwrap()
-        );
+        assert_eq!(recovered.current_state, account_state.current_state);
     }
 
     fn escrowed_registration(
@@ -1810,7 +1810,9 @@ mod tests {
         let mut rng = rand::thread_rng();
         let (proof, owner_state, trustee, ctx) = escrowed_registration(&mut rng);
 
-        let recovered = proof.recover_initial_state(&trustee.secret, &ctx).unwrap();
+        let recovered = proof
+            .recover_registration_state(&trustee.secret, &ctx)
+            .unwrap();
         assert_eq!(recovered.current_state, owner_state.current_state);
         assert_eq!(
             recovered.current_commitment().unwrap(),
@@ -1825,7 +1827,7 @@ mod tests {
         let other = EncryptionKeyPair::rand(&mut rng).unwrap();
 
         let err = proof
-            .recover_initial_state(&other.secret, &ctx)
+            .recover_registration_state(&other.secret, &ctx)
             .unwrap_err();
         assert!(
             matches!(err, Error::EscrowChunkNotInRange(_)),
@@ -1839,7 +1841,7 @@ mod tests {
         let (proof, _owner_state, trustee, _ctx) = escrowed_registration(&mut rng);
 
         let err = proof
-            .recover_initial_state(&trustee.secret, b"another-identity")
+            .recover_registration_state(&trustee.secret, b"another-identity")
             .unwrap_err();
         assert!(
             matches!(err, Error::EscrowCommitmentMismatch),
@@ -1859,51 +1861,89 @@ mod tests {
                 .unwrap();
 
         let err = proof
-            .recover_initial_state(&trustee.secret, ctx)
+            .recover_registration_state(&trustee.secret, ctx)
             .unwrap_err();
         assert!(matches!(err, Error::NoTrusteeEscrow), "got {err:?}");
     }
 
     #[test]
-    fn escrow_decrypt_rejects_a_chunk_out_of_range() {
+    fn escrow_recovery() {
+        // The escrow taken from a registration proof survives a SCALE round trip as bytes and recovers the owner's
+        // registration state, the same one the proof recovers; recovery rejects another account key and another asset.
         let mut rng = rand::thread_rng();
-        let trustee = EncryptionKeyPair::rand(&mut rng).unwrap();
+        let (proof, owner_state, trustee, ctx) = escrowed_registration(&mut rng);
+
+        let bytes = proof.get_encrypted_state().unwrap().unwrap();
+        let decoded =
+            <EncryptedAccountStateBytes as Decode>::decode(&mut bytes.encode().as_slice()).unwrap();
+        assert_eq!(decoded, bytes);
+        let escrow = decoded.decode().unwrap();
+        let recover = |account: &AccountPublicKeys, asset_id: AssetId| {
+            escrow.recover_registration_state(
+                &trustee.secret,
+                account,
+                asset_id,
+                &ctx,
+                &proof.account_state_commitment,
+            )
+        };
+
+        let recovered = recover(&proof.account, proof.asset_id).unwrap();
+        assert_eq!(recovered.current_state, owner_state.current_state);
+        assert_eq!(
+            recovered.current_state,
+            proof
+                .recover_registration_state(&trustee.secret, &ctx)
+                .unwrap()
+                .current_state
+        );
+
+        let mut another_account = proof.account.clone();
+        another_account.enc = AccountKeys::rand(&mut rng).unwrap().public_keys().enc;
+        let err = recover(&another_account, proof.asset_id).unwrap_err();
+        assert!(
+            matches!(err, Error::EscrowCommitmentMismatch),
+            "got {err:?}"
+        );
+
+        let err = recover(&proof.account, proof.asset_id + 1).unwrap_err();
+        assert!(
+            matches!(err, Error::EscrowCommitmentMismatch),
+            "got {err:?}"
+        );
+    }
+
+    #[test]
+    fn escrow_recovery_rejects_a_chunk_out_of_range() {
+        let mut rng = rand::thread_rng();
+        let (proof, _owner_state, trustee, ctx) = escrowed_registration(&mut rng);
         let enc_gen = dart_gens().force_transfer_enc_gen();
         let enc_key_gen = AccountCommitmentKeyTrait::sk_enc_gen(&dart_gens().account_comm_key());
-        let pk_t = trustee.public.get_affine().unwrap();
-        let mut escrow = EncryptedAccountState {
-            rho: EncryptedScalar {
-                ciphertexts: [(); ACCOUNT_NUM_CHUNKS].map(|_| {
-                    Ciphertext::new_given_randomness(
-                        &enc_gen,
-                        &PallasScalar::rand(&mut rng),
-                        &pk_t,
-                        &enc_key_gen,
-                    )
-                }),
-            },
-            randomness: EncryptedScalar {
-                ciphertexts: [(); ACCOUNT_NUM_CHUNKS].map(|_| {
-                    Ciphertext::new_given_randomness(
-                        &enc_gen,
-                        &PallasScalar::rand(&mut rng),
-                        &pk_t,
-                        &enc_key_gen,
-                    )
-                }),
-            },
-        };
+        let mut escrow = proof
+            .get_encrypted_state()
+            .unwrap()
+            .expect("escrowed registration")
+            .decode()
+            .unwrap();
         // Replace rho chunk 3 with an encryption of 2^ACCOUNT_CHUNK_BITS, out of range.
         let out_of_range =
             (enc_gen.into_group() * PallasScalar::from(1_u64 << ACCOUNT_CHUNK_BITS)).into_affine();
         escrow.rho.ciphertexts[3] = Ciphertext::new_given_randomness(
             &out_of_range,
             &PallasScalar::rand(&mut rng),
-            &pk_t,
+            &trustee.public.get_affine().unwrap(),
             &enc_key_gen,
         );
 
-        let err = escrow.decrypt(&trustee.secret).unwrap_err();
+        let err = escrow
+            .recover_registration_state(
+                &trustee.secret,
+                &proof.account,
+                proof.asset_id,
+                &ctx,
+                &proof.account_state_commitment,
+            )
+            .unwrap_err();
         assert!(
             matches!(err, Error::EscrowChunkNotInRange(3)),
             "got {err:?}"
@@ -1931,9 +1971,10 @@ mod tests {
         )
         .unwrap();
 
-        proof
+        let escrow = proof
             .verify(ctx, tree_params, &mut rng, &AssetPkTLookup::default())
             .unwrap();
+        assert!(escrow.is_none());
         assert!(!proof.has_encrypted_state().unwrap());
         assert!(proof.get_encrypted_state().unwrap().is_none());
     }
